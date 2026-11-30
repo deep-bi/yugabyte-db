@@ -76,11 +76,21 @@ the upload and download times in the corresponding steps.
 By default, one fresh runner runs `ann_methods_index_merge-test` and
 `org.yb.pgsql.TestPgSelect#testWhereClause` to check the restored C++ and Java
 builds. For the full suite, select `full_suite` at dispatch. That run distributes
-all registered CTest binaries and all collected Java methods across eight shards
-per suite. Up to four shards run at once. Each runs one test at a time and
+all registered CTest binaries across 16 shards and all collected Java methods
+across eight shards. Up to four shards run at once. Each runs one test at a time and
 uploads its reports. A failing shard does not cancel the others. A repository-wide
 concurrency group runs one dispatch at a time across branches and queues up to
 100 pending runs.
+
+The C++ selector sorts registered CTest names by their SHA-256 hashes and
+distributes them round-robin. This spreads related binaries across shards and
+keeps the test counts within one of each other. Each shard records its CTest
+selection in `ctest-list.txt`.
+
+The test image provides `lsof` and `ss`. The shard running `util_net_util-test`
+starts a local `chronyd -x` as the test user and checks `chronyc tracking` and
+`chronyc sourcestats` on its Unix socket. This exercises the diagnostic commands
+without adjusting the host clock or contacting an external time server.
 
 For a local build and test in one container, run `run.sh test` as before.
 `TEST_SUITE`, `TEST_SHARD_INDEX` and `TEST_SHARD_COUNT` default to `all`, `1` and

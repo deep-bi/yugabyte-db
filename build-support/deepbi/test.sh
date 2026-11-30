@@ -33,18 +33,16 @@ if [[ $suite == probe ]]; then
     "-R ^$cpp_test$ --no-tests=error --output-on-failure --output-junit /out/ctest.xml" || status=1
 elif [[ $suite != java ]]; then
   ctest --test-dir build/latest --show-only=json-v1 > /out/ctest-tests.json
-  test_count=$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["tests"]))' \
-    /out/ctest-tests.json)
-  # ctest treats an empty index selection as all tests
-  if (( shard > test_count )); then
-    echo "No C++ tests in shard $shard/$shard_count ($test_count registered)" >&2
-    exit 1
+  python3 /ci/select_cpp_tests.py /out/ctest-tests.json "$shard" "$shard_count" \
+    > /out/ctest-indices.txt
+  ctest --test-dir build/latest --show-only -I /out/ctest-indices.txt > /out/ctest-list.txt
+  if grep -Eq 'Test +#[0-9]+: util_net_util-test$' /out/ctest-list.txt; then
+    # serve chronyc over the container's unix socket without adjusting the host clock
+    chronyd -U -x 'user ybci' 'port 0' 'cmdport 0' &&
+      chronyc tracking && chronyc sourcestats || status=1
   fi
-  # interleave registered test binaries across runners
-  ctest --test-dir build/latest --show-only -I "$shard,,$shard_count" \
-    > /out/ctest-list.txt
   ./yb_build.sh "${common[@]}" --skip-build --ctest-args \
-    "--parallel 1 -I $shard,,$shard_count --output-on-failure --no-tests=error --output-junit /out/ctest.xml" \
+    "--parallel 1 -I /out/ctest-indices.txt --output-on-failure --no-tests=error --output-junit /out/ctest.xml" \
     || status=1
 fi
 

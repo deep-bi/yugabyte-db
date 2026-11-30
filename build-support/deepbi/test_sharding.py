@@ -9,6 +9,8 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
+from select_cpp_tests import select_tests
+
 
 SCRIPTS = pathlib.Path(__file__).parent
 
@@ -18,6 +20,14 @@ def container_script(name, source, output, ci):
     for old, new in (('/src', source), ('/out', output), ('/ci/', str(ci) + '/')):
         script = script.replace(old, str(new))
     return script
+
+
+class CppSelectionTest(unittest.TestCase):
+    def test_hash_order_is_independent_of_ctest_registration_order(self):
+        names = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta']
+        for inventory in (names, names[::-1]):
+            indices = select_tests(inventory, 1, 2)
+            self.assertEqual({inventory[i - 1] for i in indices}, {'delta', 'epsilon', 'gamma'})
 
 
 class PreparationTest(unittest.TestCase):
@@ -71,7 +81,8 @@ class ShardingTest(unittest.TestCase):
 
     def run_shard(self, suite='all', index=1, count=1, fail_cpp=False, fail_java=False,
                   java_tests=None, cpp_sha='fixture-source-sha', java_sha='fixture-source-sha',
-                  stale_report=None, write_java_report=True, missing_maven_settings=False):
+                  stale_report=None, write_java_report=True, missing_maven_settings=False,
+                  cpp_tests=None):
         root = pathlib.Path(tempfile.mkdtemp(dir=self.root))
         source, output, ci, tools = [root / name for name in ('source', 'out', 'ci', 'bin')]
         for directory in (source, output, ci, tools):
@@ -91,15 +102,20 @@ class ShardingTest(unittest.TestCase):
             stale_dir = source / 'java/module/target/surefire-reports_previous'
             stale_dir.mkdir(parents=True)
             (stale_dir / 'TEST-Previous.xml').write_text(stale_report)
-        cpp_tests = ['ann_methods_index_merge-test'] if suite == 'probe' else [
-            f'case_{i:02d}' for i in range(17)]
+        if cpp_tests is None:
+            cpp_tests = ['ann_methods_index_merge-test'] if suite == 'probe' else [
+                f'case_{i:02d}' for i in range(17)]
         (build / 'CTestTestfile.cmake').write_text(''.join(
             f'add_test({name} "{sys.executable}" "-c" '
             f'"raise SystemExit({int(fail_cpp and i == 0)})")\n' for i, name in enumerate(cpp_tests)))
         git = tools / 'git'
         git.write_text('#!/bin/sh\nprintf "fixture-source-sha\\n"\n')
         git.chmod(0o755)
-        shutil.copy(SCRIPTS / 'check_reports.py', ci)
+        chronyd = tools / 'chronyd'
+        chronyd.write_text('#!/bin/sh\nexit 1\n')
+        chronyd.chmod(0o755)
+        for filename in ('check_reports.py', 'select_cpp_tests.py'):
+            shutil.copy(SCRIPTS / filename, ci)
         builder = source / 'yb_build.sh'
         builder.write_text('''#!/usr/bin/env python3
 import json
@@ -200,10 +216,12 @@ if '--java-test' in args:
 
     def test_cpp_shards_cover_every_test_once(self):
         executed = []
-        for shard in range(1, 9):
-            result, output, calls = self.run_shard('cpp', shard, 8)
+        for shard in range(1, 17):
+            result, output, calls = self.run_shard('cpp', shard, 16)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            executed.extend(case.get('name') for case in ET.parse(output / 'ctest.xml').iter('testcase'))
+            cases = [case.get('name') for case in ET.parse(output / 'ctest.xml').iter('testcase')]
+            self.assertIn(len(cases), (1, 2))
+            executed.extend(cases)
             self.assertTrue(all('--skip-build' in call for call in calls))
             self.assertFalse(any('--java-test' in call for call in calls))
         self.assertEqual(collections.Counter(executed),
@@ -220,6 +238,13 @@ if '--java-test' in args:
             self.assertFalse(any('--ctest-args' in call for call in calls))
             executed.extend(selected)
         self.assertEqual(collections.Counter(executed), collections.Counter(self.java_tests))
+
+    def test_broken_chrony_still_collects_cpp_results(self):
+        names = ['util_net_util-test', 'other_test']
+        result, output, _ = self.run_shard('cpp', cpp_tests=names)
+        self.assertEqual(result.returncode, 1)
+        executed = [case.get('name') for case in ET.parse(output / 'ctest.xml').iter('testcase')]
+        self.assertCountEqual(executed, names)
 
     def test_cpp_failure_does_not_skip_java_or_pass_the_job(self):
         result, _, calls = self.run_shard(fail_cpp=True)

@@ -31,6 +31,7 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.pack.outputs.sha256 }}
+      test_matrix: ${{ steps.shards.outputs.matrix }}
     steps:
       - &checkout
         name: Check out test source
@@ -48,6 +49,23 @@ jobs:
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h . | tee out/disk-after.txt
+      - name: Select test shards
+        id: shards
+        shell: python
+        env:
+          FULL_SUITE: ${{ toJSON(inputs.full_suite) }}
+        run: |
+          import json
+          import os
+
+          counts = {"cpp": 16, "java": 8} if os.environ["FULL_SUITE"] == "true" else {"probe": 1}
+          shards = [
+              {"suite": suite, "shard": index, "count": count}
+              for suite, count in counts.items()
+              for index in range(1, count + 1)
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps({"include": shards}), file=output)
       - name: Restore Maven dependencies
         id: maven-cache
         uses: actions/cache/restore@v5
@@ -109,13 +127,11 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix:
-        suite: ${{ fromJSON(inputs.full_suite && '["cpp","java"]' || '["probe"]') }}
-        shard: ${{ fromJSON(inputs.full_suite && '[1,2,3,4,5,6,7,8]' || '[1]') }}
+      matrix: ${{ fromJSON(needs.build.outputs.test_matrix) }}
     env:
       TEST_SUITE: ${{ matrix.suite }}
       TEST_SHARD_INDEX: ${{ matrix.shard }}
-      TEST_SHARD_COUNT: ${{ inputs.full_suite && 8 || 1 }}
+      TEST_SHARD_COUNT: ${{ matrix.count }}
     steps:
       - *checkout
       - *space
