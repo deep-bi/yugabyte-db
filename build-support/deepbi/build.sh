@@ -2,18 +2,13 @@
 set -euo pipefail
 cd /src
 
-if [[ ! ${RELEASE_TAG:-} =~ ^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)-(deepbi[0-9]+)$ ]]; then
-  echo 'Expected a release tag such as v2026.1.2.0-deepbi1' >&2
-  exit 2
-fi
-base_version=${BASH_REMATCH[1]}
-build_number=${BASH_REMATCH[2]}
-version=${RELEASE_TAG#v}
 source_sha=$(git rev-parse HEAD)
 [[ $source_sha == "${SOURCE_SHA:?source SHA required}" ]]
 [[ $(git rev-parse "refs/tags/$RELEASE_TAG^{commit}") == "$source_sha" ]]
-[[ $(tr -d '\r\n' < version.txt) == "$version" ]]
 [[ -z $(git status --porcelain --untracked-files=no) ]]
+version=$(tr -d '\r\n' < version.txt)
+IFS=- read -r base_version build_number <<< "$version"
+build_number=${build_number:-PRE_RELEASE}
 mkdir -p /out/assets
 
 {
@@ -38,19 +33,19 @@ package=$(cat /out/package-path.txt)
 [[ -f $package ]]
 asset="yugabyte-${version}-el9-x86_64.tar.gz"
 mv -- "$package" "/out/assets/$asset"
-python3 - "$source_sha" "$base_version" "$build_number" "$asset" <<'PY'
+python3 - "$source_sha" "$base_version" "$build_number" "$asset" "$RELEASE_TAG" <<'PY'
 import json
 import pathlib
 import sys
 
-sha, version, build_number, asset = sys.argv[1:]
+sha, version, build_number, asset, release_tag = sys.argv[1:]
 metadata = json.loads(pathlib.Path('build/latest/version_metadata.json').read_text())
 assert metadata['git_hash'] == sha, metadata
 assert metadata['version_number'] == version, metadata
 assert metadata['build_number'] == build_number, metadata
 manifest = {
     'source_sha': sha,
-    'release_tag': f'v{version}-{build_number}',
+    'release_tag': release_tag,
     'asset': asset,
     'build_os': 'almalinux:9',
     'build_args': '--clang21 --full-lto --with-pam -j4',

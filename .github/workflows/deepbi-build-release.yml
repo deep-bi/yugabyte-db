@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing tag, for example v2026.1.2.0-deepbi1
+        description: Existing Git tag to build
         required: true
         type: string
       publish_release:
@@ -187,9 +187,10 @@ jobs:
           )
           PY
           # the release action also updates existing releases
+          tag_path=$(jq -rn --arg tag "$RELEASE_TAG" '$tag | @uri')
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             --header "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag_path")
           if [[ $status != 404 ]]; then
             echo "Expected a new release for $RELEASE_TAG, release lookup returned HTTP $status" >&2
             exit 1
