@@ -38,6 +38,18 @@ jobs:
       source_sha: ${{ steps.source.outputs.sha }}
       package_artifact_id: ${{ steps.package.outputs.artifact-id }}
     steps:
+      - name: Prepare runner disk and swap
+        run: |
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          mkdir -p out
+          df -h | tee out/disk-before.txt
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          swap_file=$(sudo mktemp /var/tmp/yb-release.swap.XXXXXXXX)
+          sudo dd if=/dev/zero of="$swap_file" bs=1M count=32768 status=none
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
+          swapon --show
+          df -h | tee out/disk-after.txt
       - name: Check out workflow tools
         uses: actions/checkout@v7
         with:
@@ -62,16 +74,8 @@ jobs:
       - name: Record source commit
         id: source
         run: |
-          mkdir -p out
           git -C source rev-parse HEAD | tee out/source-sha.txt
           echo "sha=$(cat out/source-sha.txt)" >> "$GITHUB_OUTPUT"
-      - name: Measure and reclaim unused hosted SDK space
-        run: |
-          mkdir -p out
-          df -h | tee out/disk-before.txt
-          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          df -h | tee out/disk-after.txt
       - name: Build full-LTO PAM package with four jobs
         timeout-minutes: 330
         env:
