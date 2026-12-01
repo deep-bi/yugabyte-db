@@ -12,6 +12,10 @@ on:
         description: Publish a new GitHub Release after the Rocky 9 package tests pass
         type: boolean
         default: false
+      prerelease:
+        description: Mark the published GitHub Release as a pre-release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -155,10 +159,10 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.package_artifact_id }}
           path: package
-      - name: Publish verified package
+      - name: Verify package and prepare release notes
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
@@ -182,6 +186,25 @@ jobs:
               "Source test suites are run separately by the DeepBI tests workflow.\n"
           )
           PY
-          gh release create "$RELEASE_TAG" \
-            ./*.tar.gz SHA256SUMS build-manifest.json \
-            --verify-tag --title "${RELEASE_TAG#v}" --notes-file release-notes.md
+          # the release action also updates existing releases
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          if [[ $status != 404 ]]; then
+            echo "Expected a new release for $RELEASE_TAG, release lookup returned HTTP $status" >&2
+            exit 1
+          fi
+          echo "name=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          target_commitish: ${{ github.sha }}
+          tag_name: ${{ inputs.release_tag }}
+          prerelease: ${{ inputs.prerelease }}
+          name: ${{ steps.verify.outputs.name }}
+          body_path: package/release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            package/*.tar.gz
+            package/SHA256SUMS
+            package/build-manifest.json

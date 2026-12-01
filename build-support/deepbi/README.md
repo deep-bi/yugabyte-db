@@ -85,7 +85,9 @@ concurrency group runs one dispatch at a time across branches and queues up to
 The C++ selector sorts registered CTest names by their SHA-256 hashes and
 distributes them round-robin. This spreads related binaries across shards and
 keeps the test counts within one of each other. Each shard records its CTest
-selection in `ctest-list.txt`.
+selection in `ctest-list.txt`. For `pgwrapper_pg_vector_index-test`, the selector
+applies the same split to individual GoogleTest cases. Each C++ shard records its
+assigned cases in `vector-index-cases.txt` and runs them through the test wrapper.
 
 The test image provides `lsof` and `ss`. The shard running `util_net_util-test`
 starts a local `chronyd -x` as the test user and checks `chronyc tracking` and
@@ -102,10 +104,11 @@ Set `MAVEN_CACHE_DIR` on both commands to override the location.
 ## Publication
 
 Set `publish_release=true` when running the release workflow to create a GitHub
-Release after the Rocky 9 smoke job passes. This performs a new build. The
-publication job verifies that the tag still points to the built commit and
-checks the downloaded checksums again. It does not move tags or replace an
-existing release.
+Release after the Rocky 9 smoke job passes. Also select `prerelease` to mark
+that release as a pre-release. Both options default to false.
+Each dispatch performs a new build. The publication job verifies that the tag
+still points to the built commit and checks the downloaded checksums again.
+It does not move tags or replace an existing release.
 
 The C++ and Java source suites run separately in **DeepBI tests**.
 

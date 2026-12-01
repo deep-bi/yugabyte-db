@@ -26,6 +26,24 @@ else
   bash /ci/prepare-tests.sh "$suite"
 fi
 
+run_vector_shard() {
+  local test_name=$1 binary=$2 filter
+  # use the same test wrapper to enumerate and run parameterized cases
+  YB_LIST_TESTS_ONLY=1 ./yb_build.sh "${common[@]}" --cxx-test "$test_name" --skip-build \
+    > /out/vector-index-inventory.log || return 1
+  python3 /ci/select_cpp_tests.py gtest /out/vector-index-inventory.log "$shard" "$shard_count" \
+    "tests-pgwrapper/$binary" > /out/vector-index-cases.txt || return 1
+  if [[ ! -s /out/vector-index-cases.txt ]]; then
+    if [[ -s /out/ctest-indices.txt ]]; then
+      return 0
+    fi
+    echo "No C++ tests in shard $shard/$shard_count" >&2
+    return 1
+  fi
+  filter=$(paste -sd: /out/vector-index-cases.txt) || return 1
+  ./yb_build.sh "${common[@]}" --cxx-test "$test_name" --gtest-filter "$filter" --skip-build
+}
+
 status=0
 if [[ $suite == probe ]]; then
   cpp_test=ann_methods_index_merge-test
@@ -33,17 +51,23 @@ if [[ $suite == probe ]]; then
     "-R ^$cpp_test$ --no-tests=error --output-on-failure --output-junit /out/ctest.xml" || status=1
 elif [[ $suite != java ]]; then
   ctest --test-dir build/latest --show-only=json-v1 > /out/ctest-tests.json
-  python3 /ci/select_cpp_tests.py /out/ctest-tests.json "$shard" "$shard_count" \
-    > /out/ctest-indices.txt
-  ctest --test-dir build/latest --show-only -I /out/ctest-indices.txt > /out/ctest-list.txt
-  if grep -Eq 'Test +#[0-9]+: util_net_util-test$' /out/ctest-list.txt; then
-    # serve chronyc over the container's unix socket without adjusting the host clock
-    chronyd -U -x 'user ybci' 'port 0' 'cmdport 0' &&
-      chronyc tracking && chronyc sourcestats || status=1
+  vector_binary=pg_vector_index-test
+  split_test=$(python3 /ci/select_cpp_tests.py ctest /out/ctest-tests.json "$shard" "$shard_count" \
+    "pgwrapper_$vector_binary" /out/ctest-indices.txt)
+  if [[ -s /out/ctest-indices.txt ]]; then
+    ctest --test-dir build/latest --show-only -I /out/ctest-indices.txt > /out/ctest-list.txt
+    if grep -Eq 'Test +#[0-9]+: util_net_util-test$' /out/ctest-list.txt; then
+      # serve chronyc over the container's unix socket without adjusting the host clock
+      chronyd -U -x 'user ybci' 'port 0' 'cmdport 0' &&
+        chronyc tracking && chronyc sourcestats || status=1
+    fi
+    ./yb_build.sh "${common[@]}" --skip-build --ctest-args \
+      "--parallel 1 -I /out/ctest-indices.txt --output-on-failure --no-tests=error --output-junit /out/ctest.xml" \
+      || status=1
   fi
-  ./yb_build.sh "${common[@]}" --skip-build --ctest-args \
-    "--parallel 1 -I /out/ctest-indices.txt --output-on-failure --no-tests=error --output-junit /out/ctest.xml" \
-    || status=1
+  if [[ -n $split_test ]]; then
+    run_vector_shard "$split_test" "$vector_binary" || status=1
+  fi
 fi
 
 if [[ $suite == cpp ]]; then

@@ -82,7 +82,7 @@ class ShardingTest(unittest.TestCase):
     def run_shard(self, suite='all', index=1, count=1, fail_cpp=False, fail_java=False,
                   java_tests=None, cpp_sha='fixture-source-sha', java_sha='fixture-source-sha',
                   stale_report=None, write_java_report=True, missing_maven_settings=False,
-                  cpp_tests=None):
+                  cpp_tests=None, fail_vector=False):
         root = pathlib.Path(tempfile.mkdtemp(dir=self.root))
         source, output, ci, tools = [root / name for name in ('source', 'out', 'ci', 'bin')]
         for directory in (source, output, ci, tools):
@@ -129,6 +129,17 @@ import xml.etree.ElementTree as ET
 args = sys.argv[1:]
 with open('calls.jsonl', 'a') as calls:
     calls.write(json.dumps(args) + '\\n')
+if '--cxx-test' in args:
+    assert args[args.index('--cxx-test') + 1] == 'pgwrapper_pg_vector_index-test'
+    names = [f'Vector.Search/{i}' for i in range(35)]
+    if os.environ.get('YB_LIST_TESTS_ONLY') == '1':
+        for name in names:
+            print('test descriptor: tests-pgwrapper/pg_vector_index-test:::' + name)
+    else:
+        selected = args[args.index('--gtest-filter') + 1].split(':')
+        assert selected and set(selected) <= set(names)
+        sys.exit(int('Vector.Search/0' in selected and os.environ.get('FAIL_VECTOR') == '1'))
+    sys.exit(0)
 if '--ctest-args' in args:
     sys.exit(subprocess.call(['ctest', '--test-dir', 'build/latest', '-j4', '--verbose'] +
                             shlex.split(args[args.index('--ctest-args') + 1])))
@@ -156,7 +167,7 @@ if '--java-test' in args:
         runner.write_text(container_script('test.sh', source, output, ci))
         env = dict(os.environ, HOME=str(root), PATH=f'{tools}:{os.environ["PATH"]}', TEST_SUITE=suite,
                    TEST_SHARD_INDEX=str(index), TEST_SHARD_COUNT=str(count),
-                   FAIL_JAVA=self.java_tests[0] if fail_java else '',
+                   FAIL_JAVA=self.java_tests[0] if fail_java else '', FAIL_VECTOR=str(int(fail_vector)),
                    WRITE_JAVA_REPORT=str(int(write_java_report)))
         result = subprocess.run(['bash', str(runner), '--prebuilt'], env=env, capture_output=True,
                                 text=True, timeout=30)
@@ -226,6 +237,36 @@ if '--java-test' in args:
             self.assertFalse(any('--java-test' in call for call in calls))
         self.assertEqual(collections.Counter(executed),
                          collections.Counter(f'case_{i:02d}' for i in range(17)))
+
+    def test_vector_cases_share_the_existing_cpp_shards(self):
+        names = [f'case_{i:02d}' for i in range(17)]
+        vector = 'pgwrapper_pg_vector_index-test'
+        binaries, cases = [], []
+        for shard in range(1, 17):
+            result, output, calls = self.run_shard('cpp', shard, 16, cpp_tests=names + [vector],
+                                                   fail_vector=True)
+            selected = (output / 'vector-index-cases.txt').read_text().splitlines()
+            self.assertEqual(result.returncode, int('Vector.Search/0' in selected),
+                             result.stdout + result.stderr)
+            filtered = [call for call in calls if '--gtest-filter' in call]
+            self.assertEqual([call[call.index('--gtest-filter') + 1] for call in filtered],
+                             [':'.join(selected)])
+            self.assertIn(len(selected), (2, 3))
+            self.assertTrue(all('--skip-build' in call for call in calls))
+            cases.extend(selected)
+            report = output / 'ctest.xml'
+            if report.exists():
+                binaries.extend(c.get('name') for c in ET.parse(report).iter('testcase'))
+        self.assertCountEqual(binaries, names)
+        self.assertCountEqual(cases, [f'Vector.Search/{i}' for i in range(35)])
+
+    def test_unsharded_vector_runs_once_as_a_normal_binary(self):
+        vector = 'pgwrapper_pg_vector_index-test'
+        result, output, calls = self.run_shard('cpp', cpp_tests=[vector])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([c.get('name') for c in ET.parse(output / 'ctest.xml').iter('testcase')],
+                         [vector])
+        self.assertEqual(len(calls), 1)
 
     def test_java_shards_cover_every_unique_method_once(self):
         executed = []
