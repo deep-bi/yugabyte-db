@@ -393,8 +393,9 @@ class LibraryPackager:
         ldd_result_stderr_str = ldd_result.stderr
         if ldd_result.returncode != 0:
             # The below error message is printed to stdout on some platforms (CentOS) and
-            # stderr on other platforms (Ubuntu).
-            if 'not a dynamic executable' in (ldd_result_stdout_str, ldd_result_stderr_str):
+            # stderr on other platforms (Ubuntu), possibly alongside other warnings.
+            if ('not a dynamic executable' in ldd_result_stdout_str or
+                    'not a dynamic executable' in ldd_result_stderr_str):
                 logging.debug(
                     "Not a dynamic executable: {}, ignoring dependency tracking".format(
                         elf_file_path))
