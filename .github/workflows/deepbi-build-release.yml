@@ -8,6 +8,10 @@ on:
         description: Existing Git tag to build
         required: true
         type: string
+      full_lto:
+        description: Enable full link-time optimization
+        type: boolean
+        default: false
       publish_release:
         description: Publish a new GitHub Release after the Rocky 9 package tests pass
         type: boolean
@@ -33,6 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
+      FULL_LTO: ${{ toJSON(inputs.full_lto) }}
       MAVEN_CACHE_DIR: ${{ github.workspace }}/maven-repository
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
@@ -44,11 +49,13 @@ jobs:
           mkdir -p out
           df -h | tee out/disk-before.txt
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          swap_file=$(sudo mktemp /var/tmp/yb-release.swap.XXXXXXXX)
-          sudo dd if=/dev/zero of="$swap_file" bs=1M count=32768 status=none
-          sudo mkswap "$swap_file"
-          sudo swapon "$swap_file"
-          swapon --show
+          if [[ "$FULL_LTO" == true ]]; then
+            swap_file=$(sudo mktemp /var/tmp/yb-release.swap.XXXXXXXX)
+            sudo dd if=/dev/zero of="$swap_file" bs=1M count=32768 status=none
+            sudo mkswap "$swap_file"
+            sudo swapon "$swap_file"
+            swapon --show
+          fi
           df -h | tee out/disk-after.txt
       - name: Check out workflow tools
         uses: actions/checkout@v7
@@ -76,7 +83,7 @@ jobs:
         run: |
           git -C source rev-parse HEAD | tee out/source-sha.txt
           echo "sha=$(cat out/source-sha.txt)" >> "$GITHUB_OUTPUT"
-      - name: Build full-LTO PAM package with four jobs
+      - name: Build PAM package with four jobs
         timeout-minutes: 330
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -182,7 +189,7 @@ jobs:
           assert manifest['release_tag'] == os.environ['RELEASE_TAG']
           pathlib.Path('release-notes.md').write_text(
               f"Source commit: {manifest['source_sha']}\n\n"
-              "Built on AlmaLinux 9 with Clang 21, full LTO, and PAM.\n\n"
+              f"Built on AlmaLinux 9 with `{manifest['build_args']}`.\n\n"
               f"Third-party dependencies: {manifest['thirdparty_url']}\n\n"
               "Rocky Linux 9 package smoke tests passed: SQL writes and reads, "
               "PAM login and wrong-password rejection, direct YSQL and both "

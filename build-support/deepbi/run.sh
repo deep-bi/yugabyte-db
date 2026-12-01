@@ -76,6 +76,7 @@ docker run --rm --init --name "$run_name" --shm-size=1g \
   -v "$source_dir:/src:$mount_mode" -v "$output_dir:/out" \
   "${maven_mount[@]}" \
   -e "RELEASE_TAG=${RELEASE_TAG:-}" -e "SOURCE_SHA=${SOURCE_SHA:-}" \
+  -e FULL_LTO \
   -e "TEST_SUITE=${TEST_SUITE:-all}" \
   -e "TEST_SHARD_INDEX=${TEST_SHARD_INDEX:-1}" -e "TEST_SHARD_COUNT=${TEST_SHARD_COUNT:-1}" \
   "$run_name" /usr/bin/time -v -o /out/time.txt bash "/ci/$script.sh" "${script_args[@]}"
