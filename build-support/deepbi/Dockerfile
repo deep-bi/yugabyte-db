@@ -18,6 +18,8 @@ RUN ln -s /usr/bin/python3.11 /usr/local/bin/python3 && \
     install -d -m 0750 -o ybci -g ybci /run/chrony && \
     mkdir -p /opt/yb-build /home/ybci/.m2 && \
     chown ybci:ybci /opt/yb-build /home/ybci/.m2
+# let CMake find shared librt before the empty glibc archive that full LTO rejects
+RUN test -e /usr/lib64/librt.so || ln -s librt.so.1 /usr/lib64/librt.so
 
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
     JAVA_HOME=/usr/lib/jvm/java-11-openjdk \
