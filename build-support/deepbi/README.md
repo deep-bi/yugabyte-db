@@ -2,8 +2,8 @@
 
 Two manual workflows run on standard public-repository `ubuntu-24.04` runners.
 Compilation runs as an unprivileged user in AlmaLinux 9 with Clang 21, PAM,
-and four build jobs. The release build uses full LTO. Source tests use dynamic
-linking and enable Odyssey.
+and four build jobs. The release build defaults to dynamic linking and supports
+full LTO. Source tests use dynamic linking and enable Odyssey.
 
 The current dependency manifest has an AlmaLinux 9 Clang 21 archive for dynamic
 builds. Its full-LTO archive is built on AlmaLinux 8, which the upstream selector
@@ -28,18 +28,20 @@ dispatch. The branch selected in the Actions UI supplies the workflow scripts.
 The release tag supplies the database source, so existing tags do not need to
 contain these scripts.
 
-Run **DeepBI build and release** with:
+For a package build, run **DeepBI build and release** with these inputs.
 
-- `release_tag`: `v2026.1.2.0-deepbi1`, or another existing `vX.Y.Z.W-deepbiN` tag
-- `publish_release`: `false`
+- Set `release_tag` to any existing Git tag, for example `v2026.1.2.0-deepbi1`.
+- Enable `full_lto` for a full-LTO build. It defaults to `false`.
+- Leave `publish_release` at `false` for a build and smoke test.
 
-The tag's `version.txt` must contain the matching `X.Y.Z.W-deepbiN` version.
-The workflow sets `YB_RELEASE_BUILD_NUMBER=deepbiN` and checks the generated
-version metadata against the selected commit and version.
+The workflow reads the package version from the tagged commit's `version.txt`.
+It sets `YB_RELEASE_BUILD_NUMBER` to the version suffix after the first hyphen,
+or `PRE_RELEASE` if there is no suffix. It checks the generated version metadata
+against the selected commit, base version and build number.
 
 The build uploads `deepbi-package-<run id>-<attempt>` containing:
 
-- `yugabyte-X.Y.Z.W-deepbiN-el9-x86_64.tar.gz`
+- `yugabyte-<version.txt value>-el9-x86_64.tar.gz`
 - `build-manifest.json` with the source commit, version metadata, build flags,
   and selected third-party archive URL
 - `SHA256SUMS` covering the package and manifest
@@ -119,7 +121,8 @@ receive no GitHub token. Source checkout credentials are not persisted.
 
 Before compilation, the workflows record free disk space, remove the unused
 Android, .NET, and GHC SDK directories on the disposable hosted runner, and
-record disk space again. This cleanup is not part of the local container helper.
+record disk space again. Full-LTO release builds also allocate 32 GiB of swap
+on the hosted runner. The local container helper skips this runner setup.
 The release and source-test build jobs restore Maven dependencies into a runner
 directory mounted at `/home/ybci/.m2/repository` in the container. Each build
 job saves downloaded dependencies, including after a build failure. Test runners
