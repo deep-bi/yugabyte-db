@@ -6,12 +6,9 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-def check_reports(source: pathlib.Path) -> int:
-    if source.is_file():
-        artifacts = map(pathlib.Path, source.read_text().splitlines())
-        reports = sorted({path for path in artifacts if path.match('TEST-*.xml')})
-    else:
-        reports = sorted(source.glob('*/target/surefire-reports*/TEST-*.xml'))
+def check_reports(artifact_list: pathlib.Path) -> int:
+    artifacts = map(pathlib.Path, artifact_list.read_text().splitlines())
+    reports = sorted({path for path in artifacts if path.match('TEST-*.xml')})
     executed = 0
     problems = []
     for path in reports:

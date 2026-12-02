@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-suite=${TEST_SUITE:-all}
-shard=${TEST_SHARD_INDEX:-1}
-shard_count=${TEST_SHARD_COUNT:-1}
+suite=$TEST_SUITE
+shard=$TEST_SHARD_INDEX
+shard_count=$TEST_SHARD_COUNT
 case "$suite" in
-  all|cpp|java|probe) ;;
+  cpp|java|probe) ;;
   *) echo "Unknown test suite: $suite" >&2; exit 2 ;;
 esac
 if [[ ! $shard =~ ^[1-9][0-9]*$ || ! $shard_count =~ ^[1-9][0-9]*$ ]] ||
@@ -19,12 +19,7 @@ git rev-parse HEAD > /out/source-sha.txt
 printf '%s\n' "$suite" > /out/test-suite.txt
 printf '%s/%s\n' "$shard" "$shard_count" > /out/test-shard.txt
 common=(release --clang21 --with-pam --with-odyssey -j4)
-if [[ ${1:-} == --prebuilt ]]; then
-  # Java tests also start servers from the native build
-  cmp /out/source-sha.txt build/cpp-test-source-sha.txt
-else
-  bash /ci/prepare-tests.sh "$suite"
-fi
+cmp /out/source-sha.txt build/test-source-sha.txt
 
 run_vector_shard() {
   local test_name=$1 binary=$2 filter
@@ -73,10 +68,7 @@ fi
 if [[ $suite == cpp ]]; then
   exit "$status"
 fi
-if [[ ${1:-} == --prebuilt ]]; then
-  cmp /out/source-sha.txt build/java-test-source-sha.txt
-  cp build/maven-settings.xml "$HOME/.m2/settings.xml"
-fi
+cp build/maven-settings.xml "$HOME/.m2/settings.xml"
 if [[ $suite == probe ]]; then
   java_test='org.yb.pgsql.TestPgSelect#testWhereClause'
   if ! grep -Fxq "$java_test" build/latest/java_test_list.txt; then

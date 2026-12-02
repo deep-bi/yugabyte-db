@@ -1,19 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd /src
-suite=${1:-all}
 common=(release --clang21 --with-pam --with-odyssey -j4)
 source_sha=$(git rev-parse HEAD)
-# invalidate each stamp before changing its build outputs
-rm -f build/cpp-test-source-sha.txt
-if [[ $suite == cpp ]]; then
-  ./yb_build.sh "${common[@]}" --skip-java
-else
-  rm -f build/java-test-source-sha.txt
-  # resolve Maven build extensions before spending time on C++ compilation
-  bash /ci/check_maven.sh /out
-  ./yb_build.sh "${common[@]}" --collect-java-tests
-fi
+rm -f build/test-source-sha.txt
+# resolve Maven build extensions before spending time on C++ compilation
+bash /ci/check_maven.sh
+./yb_build.sh "${common[@]}" --collect-java-tests
 # initdb must complete before invoking tests
 ./yb_build.sh "${common[@]}" initdb --skip-java
 grep -Eq '^#define[[:space:]]+USE_PAM[[:space:]]+1$' \
@@ -29,8 +22,5 @@ for tool in yb-controller-server yb-controller-cli; do
   fi
 done
 
-if [[ $suite != cpp ]]; then
-  cp "$HOME/.m2/settings.xml" build/maven-settings.xml
-  printf '%s\n' "$source_sha" > build/java-test-source-sha.txt
-fi
-printf '%s\n' "$source_sha" > build/cpp-test-source-sha.txt
+cp "$HOME/.m2/settings.xml" build/maven-settings.xml
+printf '%s\n' "$source_sha" > build/test-source-sha.txt

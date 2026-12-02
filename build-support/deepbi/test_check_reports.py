@@ -12,15 +12,18 @@ class CheckReportsTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
+        self.artifacts = self.root / 'artifacts.txt'
+        self.artifacts.touch()
 
     def report(self, name, content):
-        path = self.root / 'yb-pgsql' / 'target' / f'surefire-reports_{name}' / f'TEST-{name}.xml'
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self.root / f'TEST-{name}.xml'
         path.write_text(content)
+        with self.artifacts.open('a') as artifacts:
+            print(path, file=artifacts)
 
     def check(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return check_reports(self.root)
+            return check_reports(self.artifacts)
 
     def test_missing_reports_fail(self):
         self.assertEqual(self.check(), 1)

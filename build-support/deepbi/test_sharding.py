@@ -31,7 +31,7 @@ class CppSelectionTest(unittest.TestCase):
 
 
 class PreparationTest(unittest.TestCase):
-    def test_cpp_prepare_stages_controller_and_preserves_java_revision(self):
+    def test_prepare_stages_controller_maven_settings_and_source_commit(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             source = root / 'source'
@@ -39,8 +39,6 @@ class PreparationTest(unittest.TestCase):
             config = build / 'latest/postgres/include/server/pg_config.h'
             config.parent.mkdir(parents=True)
             config.write_text('#define USE_PAM 1\n')
-            java_stamp = build / 'java-test-source-sha.txt'
-            java_stamp.write_text('older-commit\n')
             tools = root / 'bin'
             tools.mkdir()
             git = tools / 'git'
@@ -60,15 +58,19 @@ prep_ybc_testing() {
   cp /bin/true build/ybc/yb-controller-cli
 }
 ''')
-            script = container_script('prepare-tests.sh', source, root / 'out', root / 'ci')
-            result = subprocess.run(['bash', '-c', script, 'prepare-tests.sh', 'cpp'],
-                                    env=dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'),
-                                    capture_output=True, text=True, timeout=30)
+            ci = root / 'ci'
+            ci.mkdir()
+            (ci / 'check_maven.sh').write_text(
+                'mkdir -p "$HOME/.m2"\necho "<settings/>" > "$HOME/.m2/settings.xml"\n')
+            script = container_script('prepare-tests.sh', source, root / 'out', ci)
+            env = dict(os.environ, HOME=str(root), PATH=f'{tools}:{os.environ["PATH"]}')
+            result = subprocess.run(['bash', '-c', script],
+                                    env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(os.access(build / 'ybc/yb-controller-server', os.X_OK))
             self.assertTrue(os.access(build / 'ybc/yb-controller-cli', os.X_OK))
-            self.assertEqual((build / 'cpp-test-source-sha.txt').read_text(), 'current-commit\n')
-            self.assertEqual(java_stamp.read_text(), 'older-commit\n')
+            self.assertEqual((build / 'test-source-sha.txt').read_text(), 'current-commit\n')
+            self.assertEqual((build / 'maven-settings.xml').read_text(), '<settings/>\n')
 
 
 @unittest.skipUnless(shutil.which('ctest'), 'CTest is required')
@@ -79,8 +81,8 @@ class ShardingTest(unittest.TestCase):
         self.root = pathlib.Path(self.temp.name)
         self.java_tests = [f'org.yb.TestShard#method{i:02d}[parameter {i}]' for i in range(17)]
 
-    def run_shard(self, suite='all', index=1, count=1, fail_cpp=False, fail_java=False,
-                  java_tests=None, cpp_sha='fixture-source-sha', java_sha='fixture-source-sha',
+    def run_shard(self, suite, index=1, count=1, fail_cpp=False, fail_java=False,
+                  java_tests=None, source_sha='fixture-source-sha',
                   stale_report=None, write_java_report=True, missing_maven_settings=False,
                   cpp_tests=None, fail_vector=False):
         root = pathlib.Path(tempfile.mkdtemp(dir=self.root))
@@ -88,11 +90,8 @@ class ShardingTest(unittest.TestCase):
         for directory in (source, output, ci, tools):
             directory.mkdir()
         build = source / 'build' / 'latest'
-        config = build / 'postgres' / 'include' / 'server' / 'pg_config.h'
-        config.parent.mkdir(parents=True)
-        config.write_text('#define USE_PAM 1\n')
-        (build.parent / 'cpp-test-source-sha.txt').write_text(cpp_sha + '\n')
-        (build.parent / 'java-test-source-sha.txt').write_text(java_sha + '\n')
+        build.mkdir(parents=True)
+        (build.parent / 'test-source-sha.txt').write_text(source_sha + '\n')
         (root / '.m2').mkdir()
         if not missing_maven_settings:
             shutil.copy(SCRIPTS / 'maven-settings.xml', build.parent)
@@ -163,13 +162,13 @@ if '--java-test' in args:
 ''')
         builder.chmod(0o755)
         # relocate container mount paths while exercising the actual orchestration script
-        runner = root / 'test.sh'
-        runner.write_text(container_script('test.sh', source, output, ci))
+        runner = root / 'test-prebuilt.sh'
+        runner.write_text(container_script(runner.name, source, output, ci))
         env = dict(os.environ, HOME=str(root), PATH=f'{tools}:{os.environ["PATH"]}', TEST_SUITE=suite,
                    TEST_SHARD_INDEX=str(index), TEST_SHARD_COUNT=str(count),
                    FAIL_JAVA=self.java_tests[0] if fail_java else '', FAIL_VECTOR=str(int(fail_vector)),
                    WRITE_JAVA_REPORT=str(int(write_java_report)))
-        result = subprocess.run(['bash', str(runner), '--prebuilt'], env=env, capture_output=True,
+        result = subprocess.run(['bash', str(runner)], env=env, capture_output=True,
                                 text=True, timeout=30)
         calls_file = source / 'calls.jsonl'
         calls = [json.loads(line) for line in calls_file.read_text().splitlines()] \
@@ -205,9 +204,9 @@ if '--java-test' in args:
                 self.assertIn('--ctest-args', calls[0])
 
     def test_wrong_source_commit_stops_before_tests(self):
-        for suite, stamp in [('cpp', 'cpp_sha'), ('java', 'cpp_sha'), ('java', 'java_sha')]:
-            with self.subTest(suite=suite, stamp=stamp):
-                result, _, calls = self.run_shard(suite, **{stamp: 'some-other-commit'})
+        for suite in ('cpp', 'java', 'probe'):
+            with self.subTest(suite=suite):
+                result, _, calls = self.run_shard(suite, source_sha='some-other-commit')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, [])
 
@@ -287,11 +286,6 @@ if '--java-test' in args:
         executed = [case.get('name') for case in ET.parse(output / 'ctest.xml').iter('testcase')]
         self.assertCountEqual(executed, names)
 
-    def test_cpp_failure_does_not_skip_java_or_pass_the_job(self):
-        result, _, calls = self.run_shard(fail_cpp=True)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(sum('--java-test' in call for call in calls), len(self.java_tests))
-
     def test_java_failure_does_not_skip_remaining_methods_or_pass_the_job(self):
         result, _, calls = self.run_shard('java', fail_java=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -308,8 +302,8 @@ if '--java-test' in args:
         result, _, _ = self.run_shard('java', java_tests=[])
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_invalid_selection_fails_before_building(self):
-        for suite, index, count in [('typo', 1, 8), ('cpp', 0, 8), ('cpp', 9, 8),
+    def test_invalid_selection_fails_before_tests(self):
+        for suite, index, count in [('all', 1, 1), ('typo', 1, 8), ('cpp', 0, 8), ('cpp', 9, 8),
                                     ('java', 1, 0), ('java', 'x', 8), ('java', 1, '08')]:
             with self.subTest(suite=suite, index=index, count=count):
                 result, _, calls = self.run_shard(suite, index, count)

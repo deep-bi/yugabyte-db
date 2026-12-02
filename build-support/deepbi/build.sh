@@ -21,8 +21,7 @@ mkdir -p /out/assets
 } > /out/tool-versions.txt 2>&1
 
 # resolve Maven build extensions before spending time on C++ compilation
-# TODO: restore Maven after C++ compilation once the build is stable
-bash /ci/check_maven.sh /out
+bash /ci/check_maven.sh
 lto_flag=--no-lto
 if [[ ${FULL_LTO:-false} == true ]]; then
   lto_flag=--full-lto
