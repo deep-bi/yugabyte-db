@@ -75,11 +75,7 @@ DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_min_conns_per_db, 1,
     "Minimum number of physical connections, that will be present in pool. "
     "This limit is not considered while closing a broken physical connection.");
 
-DEFINE_NON_RUNTIME_bool(ysql_conn_mgr_use_unix_conn, true,
-    "Enable unix socket connections between Ysql Connection Manager and pg_backend. "
-    "For pg_backend to accept unix socket connection by Ysql Connection Manager add "
-    "'local all yugabyte trust' in hba.conf (set ysql_hba_conf_csv as 'local all yugabyte trust')."
-    );
+DEPRECATE_FLAG(bool, ysql_conn_mgr_use_unix_conn, "11_2026");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_server_lifetime, 3600,
     "Specifies the maximum duration (in seconds) that a backend PostgreSQL connection "
@@ -99,12 +95,11 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(string, log_settings, "",
     "in this string will be enabled. Omitted settings will remain disabled. 'log_config' is "
     "accepted for backward compatibility but has no effect, as config logging is always on.");
 
-DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 15000,
-    "Maximum time (in milliseconds) to wait for each startup & auth message from client. "
-    "If the client does not send a startup or auth packet/response within this timeout, the "
-    "connection is closed. Note that this is a per-message timeout, not a total timeout for the "
-    "entire auth process. This timeout applies individually to the TLS handshake, startup packet, "
-    "and each auth packet received from the client.");
+DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 60000,
+    "Maximum time (in milliseconds) a client has to log in, counted from when Connection "
+    "Manager accepts its connection. The TLS handshake, startup packet and authentication "
+    "messages must all arrive within it, or the connection is closed. Like PostgreSQL's "
+    "authentication_timeout.");
 
 DEFINE_NON_RUNTIME_uint64(ysql_conn_mgr_log_max_size, 0,
     "Max ysql connection manager log size(in bytes) after which the log file gets rolled over");
@@ -223,6 +218,12 @@ DEFINE_NON_RUNTIME_CONN_MGR_FLAG(uint32, socket_listen_backlog, 128,
     "Connection Manager's listening socket (the backlog argument to listen(2)). "
     "Incoming connections beyond this limit may be refused or dropped during connection bursts.");
 
+DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, pool_attach_check, true,
+    "When enabled, before attaching a pooled backend connection to a client, Ysql Connection "
+    "Manager checks whether the backend has closed its socket (for example after "
+    "pg_terminate_backend() or a backend crash). Such a connection is discarded and another "
+    "backend is used, instead of failing the client's query with a broken connection error.");
+
 DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, full_tls_handshake, true,
     "When true, Ysql Connection Manager builds its server SSL_CTX via PostgreSQL's "
     "be_tls_init() so the client-facing TLS handshake honours the full set of "
@@ -239,6 +240,10 @@ DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, cert_auth, true,
     "such rules see a client that presented none. Requires ysql_conn_mgr_full_tls_handshake, "
     "which is what makes the connection manager verify the client certificate the same way "
     "PostgreSQL would.");
+
+DEFINE_test_flag(uint32, ysql_conn_mgr_shutdown_delay_ms, 0,
+    "Time (in ms) that Ysql Connection Manager waits during SIGINT/SIGTERM shutdown before the "
+    "process exits.");
 
 namespace {
 
@@ -393,6 +398,12 @@ Status YsqlConnMgrWrapper::Start() {
   // also be inherited from this process's environment, so pass the intent separately. It refuses
   // to start if the provider did not come up.
   proc_->SetEnv(YSQL_CONN_MGR_REQUIRE_FIPS, FLAGS_openssl_require_fips ? "true" : "false");
+
+  unsetenv("YB_YSQL_CONN_MGR_TEST_SHUTDOWN_DELAY_MS");
+  if (FLAGS_TEST_ysql_conn_mgr_shutdown_delay_ms > 0) {
+    proc_->SetEnv("YB_YSQL_CONN_MGR_TEST_SHUTDOWN_DELAY_MS",
+                  std::to_string(FLAGS_TEST_ysql_conn_mgr_shutdown_delay_ms));
+  }
 
 #ifdef THREAD_SANITIZER
   // Disable thread leak detection for the Ysql Connection Manager (Odyssey) process.

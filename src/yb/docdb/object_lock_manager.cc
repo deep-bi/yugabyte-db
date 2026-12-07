@@ -200,12 +200,14 @@ struct WaiterEntry {
       size_t resume_it_offset_)
       : transaction_entry(std::move(transaction_entry_)),
         lock_data(std::move(lock_data_)),
-        resume_it_offset(resume_it_offset_) {}
+        resume_it_offset(resume_it_offset_),
+        wait_state(ash::WaitStateInfo::CurrentWaitState()) {}
 
   WaiterEntry(WaiterEntry&& other)
     : transaction_entry(std::move(other.transaction_entry)),
       lock_data(std::move(other.lock_data)),
       resume_it_offset(other.resume_it_offset),
+      wait_state(std::move(other.wait_state)),
       waiter_registration(std::move(other.waiter_registration)),
       blockers(std::move(other.blockers)),
       blocking_txn_ids(std::move(other.blocking_txn_ids)) {}
@@ -239,6 +241,9 @@ struct WaiterEntry {
   TrackedTxnLockEntryPtr transaction_entry;
   LockData lock_data;
   size_t resume_it_offset;
+  // Wait state of the request that is waiting for the lock. Resumption happens on a different
+  // thread, which adopts it so that ASH attributes the waiter's activity to the right request.
+  ash::WaitStateInfoPtr wait_state;
   // Below fields are operated under corresponding ObjectLockedBatchEntry::mutex.
   std::unique_ptr<ScopedWaitingTxnRegistration> waiter_registration;
   std::shared_ptr<ConflictDataManager> blockers;
@@ -445,10 +450,14 @@ class ObjectLockManagerImpl {
       std::unordered_map<ObjectLockOwner, std::vector<TransactionId>>& blockers_by_owner)
       EXCLUDES(global_mutex_);
 
+  void UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet)
+      EXCLUDES(global_mutex_);
+
   size_t TEST_LocksSize(LocksMapType locks_map);
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
-  LockStateMap TEST_GetLockStateMapForTxn(const TransactionId& txn) const;
+  LockStateMap TEST_GetLockStateMapForTxn(TransactionId txn) const;
+  TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const;
 
  private:
   friend struct WaiterEntry;
@@ -463,7 +472,9 @@ class ObjectLockManagerImpl {
   void ReleaseExclusiveLockIntents(
       std::span<const LockBatchEntry<ObjectLockManager>> key_to_intent_type);
 
-  TrackedTxnLockEntryPtr GetTransactionEntryUnlocked(const TransactionId& txn_id)
+  TrackedTxnLockEntryPtr GetTransactionEntryIfExists(TransactionId txn_id)
+      const EXCLUDES(global_mutex_);
+  TrackedTxnLockEntryPtr GetTransactionEntryUnlocked(TransactionId txn_id)
       REQUIRES(global_mutex_);
 
   // Make sure the entries exist in the locks_ map and return pointers so we can access
@@ -568,6 +579,11 @@ class ObjectLockManagerImpl {
 };
 
 void WaiterEntry::Resume(ObjectLockManagerImpl* lock_manager, Status resume_with_status) {
+  // DoLock normally moves the request on to its next state, by invoking the callback or by
+  // re-entering the wait queue. Revert to OnCpu_Passive if it returns without doing either.
+  ADOPT_WAIT_STATE(wait_state);
+  SET_WAIT_STATUS(OnCpu_Passive);
+  SCOPED_WAIT_STATUS(OnCpu_Active);
   {
     std::lock_guard txn_lock(transaction_entry->mutex);
     transaction_entry->was_a_blocker =
@@ -757,8 +773,19 @@ void ObjectLockManagerImpl::ReleaseExclusiveLockIntents(
   }
 }
 
-TrackedTxnLockEntryPtr ObjectLockManagerImpl::GetTransactionEntryUnlocked(
-    const TransactionId& txn_id) {
+TrackedTxnLockEntryPtr ObjectLockManagerImpl::GetTransactionEntryIfExists(
+    TransactionId txn_id) const {
+  {
+    std::lock_guard lock(global_mutex_);
+    auto txn_it = txn_locks_.find(txn_id);
+    if (txn_it == txn_locks_.end()) {
+      return nullptr;
+    }
+    return txn_it->second;
+  }
+}
+
+TrackedTxnLockEntryPtr ObjectLockManagerImpl::GetTransactionEntryUnlocked(TransactionId txn_id) {
   // TODO: Should we switch similar logic of allocation and reuse as with lock entries?
   const auto& [it, _] = txn_locks_.emplace(txn_id, std::make_shared<TrackedTransactionLockEntry>());
   return it->second;
@@ -812,6 +839,14 @@ void ObjectLockManagerImpl::Lock(LockData&& data) {
   TRACE("Locking a batch of $0 keys", data.key_to_lock.lock_batch.size());
   auto transaction_entry = Reserve(data.key_to_lock.lock_batch, data.object_lock_owner);
   if (transaction_entry->HandleRedundantLock(data.key_to_lock.lock_batch, data.object_lock_owner)) {
+    // Session's fastpath buffer might be full, drain pending fastpath requests so that subsequent
+    // requests can use the fastpath again. Note that AcquireExclusiveLockIntents must not be called
+    // for a redundant request, as exclusive intents are released based on the granted lock state,
+    // which a redundant acquire doesn't update.
+    if (shared_manager_) {
+      std::lock_guard lock(global_mutex_);
+      ConsumePendingSharedLockRequestsUnlocked(data.object_lock_owner.txn_id);
+    }
     data.callback(Status::OK());
     return;
   }
@@ -985,7 +1020,10 @@ bool ObjectLockManagerImpl::DoLockSingleEntry(
     old_value = entry->num_holding.load();
     if (should_check_wq || ((old_value ^ existing_state) & conflicting_lock_state) != 0) {
       DEBUG_ONLY_TEST_SYNC_POINT("ObjectLockManagerImpl::DoLockSingleEntry");
-      SCOPED_WAIT_STATUS(LockedBatchEntry_Lock);
+      // The request waits in the queue after this thread returns, and is resumed on another thread
+      // (see WaiterEntry::Resume).
+      ASH_ENABLE_CONCURRENT_UPDATES();
+      SET_WAIT_STATUS(ObjectLock_WaitInQueue);
       VLOG(1) << AsString(object_lock_owner) << " added to wait-queue on " << AsString(lock_entry);
       transaction_entry->AddAcquiredLockUnlocked(
           lock_entry, object_lock_owner, LocksMapType::kWaiting);
@@ -1593,6 +1631,15 @@ void ObjectLockManagerImpl::PopulateObjectLockWaiterBlockers(
   }
 }
 
+void ObjectLockManagerImpl::UpdateStatusTablet(
+    TransactionId txn_id, const TabletId& status_tablet) {
+  if (auto txn_entry = GetTransactionEntryIfExists(txn_id)) {
+    std::lock_guard txn_lock(txn_entry->mutex);
+    txn_entry->status_tablet = status_tablet;
+    VLOG_WITH_FUNC(1) << "Updated status tablet for " << txn_id << " to " << status_tablet;
+  }
+}
+
 void ObjectLockManagerImpl::DumpStoredObjectLocksMap(
     std::ostream& out, std::string_view caption, LocksMapType locks_map) {
   out << R"(
@@ -1646,18 +1693,20 @@ size_t ObjectLockManagerImpl::TEST_WaitingLocksSize() {
   return TEST_LocksSize(LocksMapType::kWaiting);
 }
 
-LockStateMap ObjectLockManagerImpl::TEST_GetLockStateMapForTxn(const TransactionId& txn) const {
-  TrackedTxnLockEntryPtr txn_entry;
-  {
-    std::lock_guard lock(global_mutex_);
-    auto txn_it = txn_locks_.find(txn);
-    if (txn_it == txn_locks_.end()) {
-      return {};
-    }
-    txn_entry = txn_it->second;
+LockStateMap ObjectLockManagerImpl::TEST_GetLockStateMapForTxn(TransactionId txn) const {
+  if (auto txn_entry = GetTransactionEntryIfExists(txn)) {
+    std::lock_guard txn_lock(txn_entry->mutex);
+    return txn_entry->existing_states;
   }
-  std::lock_guard txn_lock(txn_entry->mutex);
-  return txn_entry->existing_states;
+  return {};
+}
+
+TabletId ObjectLockManagerImpl::TEST_GetStatusTabletForTxn(TransactionId txn) const {
+  if (auto txn_entry = GetTransactionEntryIfExists(txn)) {
+    std::lock_guard txn_lock(txn_entry->mutex);
+    return txn_entry->status_tablet;
+  }
+  return {};
 }
 
 ObjectLockManager::ObjectLockManager(
@@ -1722,6 +1771,10 @@ void ObjectLockManager::PopulateObjectLockWaiterBlockers(
   impl_->PopulateObjectLockWaiterBlockers(blockers_by_owner);
 }
 
+void ObjectLockManager::UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet) {
+  impl_->UpdateStatusTablet(txn_id, status_tablet);
+}
+
 size_t ObjectLockManager::TEST_GrantedLocksSize() {
   return impl_->TEST_GrantedLocksSize();
 }
@@ -1730,8 +1783,12 @@ size_t ObjectLockManager::TEST_WaitingLocksSize() {
   return impl_->TEST_WaitingLocksSize();
 }
 
-LockStateMap ObjectLockManager::TEST_GetLockStateMapForTxn(const TransactionId& txn) const {
+LockStateMap ObjectLockManager::TEST_GetLockStateMapForTxn(TransactionId txn) const {
   return impl_->TEST_GetLockStateMapForTxn(txn);
+}
+
+TabletId ObjectLockManager::TEST_GetStatusTabletForTxn(TransactionId txn) const {
+  return impl_->TEST_GetStatusTabletForTxn(txn);
 }
 
 }  // namespace yb::docdb
