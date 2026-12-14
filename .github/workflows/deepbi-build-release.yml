@@ -33,7 +33,17 @@ defaults:
     shell: bash
 
 jobs:
+  lto_dependencies:
+    if: inputs.full_lto
+    uses: ./.github/workflows/deepbi-el9-lto-dependencies.yml
+    with:
+      release_tag: ${{ inputs.release_tag }}
+    permissions:
+      contents: write
+
   build:
+    needs: lto_dependencies
+    if: ${{ !cancelled() && (!inputs.full_lto || needs.lto_dependencies.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -131,6 +141,7 @@ jobs:
 
   smoke:
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -164,7 +175,7 @@ jobs:
           retention-days: 7
 
   release:
-    if: inputs.publish_release
+    if: ${{ !cancelled() && inputs.publish_release && needs.smoke.result == 'success' }}
     needs: [build, smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 15

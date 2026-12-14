@@ -1,6 +1,11 @@
 name: DeepBI EL9 full-LTO dependencies
 
 on:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       release_tag:
@@ -11,10 +16,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deepbi-el9-lto-dependencies
+  queue: max
+
 jobs:
-  build:
+  lookup:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+      tag: ${{ steps.pin.outputs.tag }}
+      name: ${{ steps.pin.outputs.name }}
+      build_required: ${{ steps.lookup.outputs.build_required }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -34,15 +48,49 @@ jobs:
           echo "sha=$thirdparty_sha" >> "$GITHUB_OUTPUT"
           echo "name=$thirdparty_name" >> "$GITHUB_OUTPUT"
           echo "tag=$thirdparty_tag" >> "$GITHUB_OUTPUT"
+      - name: Check published dependency archive
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          NAME: ${{ steps.pin.outputs.name }}
+        run: |
+          status=$(curl --silent --show-error --output release.json --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+          case "$status" in
+            200)
+              if ! jq -e --arg archive "$NAME.tar.gz" '
+                [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $files
+                | .draft == false and ([$archive, ($archive + ".sha256")] - $files == [])
+              ' release.json > /dev/null; then
+                echo "::error::Expected a published archive and checksum on dependency release $TAG"
+                exit 1
+              fi
+              echo "Reusing dependency release $TAG"
+              echo "build_required=false" >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo "build_required=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Dependency release lookup for $TAG returned HTTP $status"; exit 1 ;;
+          esac
+
+  build:
+    needs: lookup
+    if: needs.lookup.outputs.build_required == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      artifact_id: ${{ steps.package.outputs.artifact-id }}
+    steps:
       - uses: actions/checkout@v7
         with:
           repository: yugabyte/yugabyte-db-thirdparty
-          ref: ${{ steps.pin.outputs.sha }}
-          path: dependencies/${{ steps.pin.outputs.name }}
+          ref: ${{ needs.lookup.outputs.sha }}
+          path: dependencies/${{ needs.lookup.outputs.name }}
           persist-credentials: false
       - name: Build and verify dependency archive
         env:
-          NAME: ${{ steps.pin.outputs.name }}
+          NAME: ${{ needs.lookup.outputs.name }}
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           docker run --rm --user root \
@@ -55,30 +103,28 @@ jobs:
           cd dependencies
           sha256sum --check "$NAME.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
+        id: package
         with:
-          name: el9-lto-dependencies
+          name: el9-lto-dependencies-${{ github.run_attempt }}
           path: dependencies/*.tar.gz*
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
-    outputs:
-      tag: ${{ steps.pin.outputs.tag }}
-      name: ${{ steps.pin.outputs.name }}
 
   publish:
-    needs: build
+    needs: [lookup, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: el9-lto-dependencies
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
       - name: Publish dependency archive and checksum
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
-          NAME: ${{ needs.build.outputs.name }}
+          TAG: ${{ needs.lookup.outputs.tag }}
+          NAME: ${{ needs.lookup.outputs.name }}
         run: |
           gh release create "$TAG" "$NAME.tar.gz" "$NAME.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \

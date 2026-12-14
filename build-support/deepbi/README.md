@@ -7,10 +7,11 @@ Set `release_tag` to an existing Git tag. The workflow builds that commit on
 AlmaLinux 9 with Clang 21 and PAM, using the package version from `version.txt`.
 
 - `full_lto` enables full LTO and adds 32 GiB of swap on the runner. The default
-  build uses dynamic linking. Before the first full-LTO build for a dependency
-  revision, run **DeepBI EL9 full-LTO dependencies** with the database tag. It
-  publishes the AlmaLinux 9 Clang 21 archive and checksum as a prerelease in
-  this repository. Tags with the same dependency revision reuse that archive.
+  build uses dynamic linking. A full-LTO build calls **DeepBI EL9 full-LTO
+  dependencies** automatically. The first run for a pinned dependency revision
+  builds and publishes the AlmaLinux 9 Clang 21 archive and checksum as a
+  dependency prerelease, even when `publish_release` is off. Later runs reuse
+  that archive. You can also run the dependency workflow manually ahead of time.
   The tagged PAM linker check must allow EL9's `libeconf` dependency.
 - `publish_release` creates a new GitHub Release after the Rocky 9 smoke test
   passes and the workflow rechecks the tag. Use a tag that has no GitHub Release
