@@ -21,10 +21,17 @@ mkdir -p /out/assets
 } > /out/tool-versions.txt 2>&1
 
 # resolve Maven build extensions before spending time on C++ compilation
-# TODO: restore Maven after C++ compilation once the build is stable
-bash /ci/check_maven.sh /out
+bash /ci/check_maven.sh
 lto_flag=--no-lto
 if [[ ${FULL_LTO:-false} == true ]]; then
+  # check the tag's allowlist against this image before the expensive build
+  build-support/check_lto_dependencies.sh --with-pam /usr/lib64/libpam.so.0
+  source /ci/el9-lto-archive.sh build-support/thirdparty_archives.yml
+  export YB_THIRDPARTY_URL="https://github.com/${GITHUB_REPOSITORY:?}/releases/download/$thirdparty_tag/$thirdparty_name.tar.gz"
+  python3 python/yugabyte/download_and_extract_archive.py --url "$YB_THIRDPARTY_URL" \
+    --dest-dir-parent /opt/yb-build/thirdparty
+  export YB_THIRDPARTY_DIR="/opt/yb-build/thirdparty/$thirdparty_name"
+  export YB_DOWNLOAD_THIRDPARTY=0
   lto_flag=--full-lto
 fi
 build_args="--clang21 $lto_flag --with-pam -j4"

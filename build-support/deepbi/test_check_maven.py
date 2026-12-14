@@ -15,26 +15,16 @@ class CheckMavenTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
-        self.settings = self.root / 'maven settings.xml'
-        self.output = self.root / 'out'
+        self.settings = self.root / '.m2/settings.xml'
         self.calls = self.root / 'mvn-calls.txt'
         self.tools = self.root / 'bin'
         self.tools.mkdir()
         self.tool('curl', '''#!/usr/bin/env bash
-if [[ $1 == --version ]]; then echo 'curl fixture'; exit 0; fi
 printf '%s\\n' "$*" > "$CHECK_MAVEN_TEST_ROOT/curl-call.txt"
-while (( $# )); do
-  case "$1" in
-    --dump-header) printf 'HTTP/2 %s\\n' "$CHECK_MAVEN_HTTP_CODE" > "$2"; shift 2 ;;
-    --output) printf 'probe body\\n' > "$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-printf 'http_code=%s\\n' "$CHECK_MAVEN_HTTP_CODE"
+printf '%s' "$CHECK_MAVEN_HTTP_CODE"
 exit "$CHECK_MAVEN_CURL_STATUS"
 ''')
         self.tool('mvn', '''#!/usr/bin/env bash
-if [[ $1 == --version ]]; then echo 'Maven fixture'; exit 0; fi
 printf '%s\\n' "$*" >> "$CHECK_MAVEN_TEST_ROOT/mvn-calls.txt"
 exit "$CHECK_MAVEN_MVN_STATUS"
 ''')
@@ -46,15 +36,14 @@ exit "$CHECK_MAVEN_MVN_STATUS"
 
     def run_check(self, http=200, curl_status=0, maven_status=0):
         self.calls.write_text('')
-        env = dict(os.environ, PATH=f'{self.tools}:{os.environ["PATH"]}',
+        env = dict(os.environ, HOME=str(self.root), PATH=f'{self.tools}:{os.environ["PATH"]}',
                    CHECK_MAVEN_TEST_ROOT=str(self.root), CHECK_MAVEN_HTTP_CODE=str(http),
                    CHECK_MAVEN_CURL_STATUS=str(curl_status),
                    CHECK_MAVEN_MVN_STATUS=str(maven_status))
-        return subprocess.run(['bash', str(SCRIPT), str(self.output), str(self.settings)],
+        return subprocess.run(['bash', str(SCRIPT)],
                               env=env, capture_output=True, text=True, timeout=10)
 
     def assert_repository(self, expected):
-        self.assertEqual((self.output / 'maven-repository.txt').read_text().strip(), expected)
         root = ET.parse(self.settings).getroot()
         mirrors = root.findall('m:mirrors/m:mirror', NAMESPACE)
         if expected == 'central':
@@ -71,6 +60,8 @@ exit "$CHECK_MAVEN_MVN_STATUS"
     def test_healthy_central_is_used(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('HTTP 200 (curl exit 0)', result.stdout)
+        self.assertIn('Using central', result.stdout)
         self.assert_repository('central')
         probe = (self.root / 'curl-call.txt').read_text()
         self.assertIn('--connect-timeout 5', probe)
@@ -82,6 +73,7 @@ exit "$CHECK_MAVEN_MVN_STATUS"
             with self.subTest(status=status):
                 result = self.run_check(http=status)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Using google-maven-central', result.stdout)
                 self.assert_repository('google-maven-central')
 
     def test_network_failures_select_mirror(self):

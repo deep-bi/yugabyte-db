@@ -27,7 +27,8 @@ ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
 USER ybci
 RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh && \
     sh /tmp/rustup.sh -y --profile minimal && rm /tmp/rustup.sh
-COPY build.sh check_maven.sh maven-settings.xml /ci/
+COPY build.sh prepare-tests.sh test-prebuilt.sh check_maven.sh check_reports.py maven-settings.xml \
+     select_cpp_tests.py el9-lto-archive.sh /ci/
 WORKDIR /src
 
 FROM rockylinux:9 AS smoke
