@@ -23,15 +23,21 @@ mkdir -p /out/assets
 # resolve Maven build extensions before spending time on C++ compilation
 bash /ci/check_maven.sh
 lto_flag=--no-lto
+thirdparty_url=
 if [[ ${FULL_LTO:-false} == true ]]; then
   # check the tag's allowlist against this image before the expensive build
   build-support/check_lto_dependencies.sh --with-pam /usr/lib64/libpam.so.0
   source /ci/el9-lto-archive.sh build-support/thirdparty_archives.yml
-  export YB_THIRDPARTY_URL="https://github.com/${GITHUB_REPOSITORY:?}/releases/download/$thirdparty_tag/$thirdparty_name.tar.gz"
-  python3 python/yugabyte/download_and_extract_archive.py --url "$YB_THIRDPARTY_URL" \
-    --dest-dir-parent /opt/yb-build/thirdparty
+  (
+    cd /out/lto-dependencies
+    sha256sum --check "$thirdparty_name.tar.gz.sha256"
+    mkdir -p /opt/yb-build/thirdparty
+    tar -xzf "$thirdparty_name.tar.gz" -C /opt/yb-build/thirdparty
+  )
   export YB_THIRDPARTY_DIR="/opt/yb-build/thirdparty/$thirdparty_name"
+  [[ -d "$YB_THIRDPARTY_DIR/installed" ]]
   export YB_DOWNLOAD_THIRDPARTY=0
+  thirdparty_url="https://github.com/yugabyte/yugabyte-db-thirdparty/tree/$thirdparty_sha"
   lto_flag=--full-lto
 fi
 build_args="--clang21 $lto_flag --with-pam -j4"
@@ -45,12 +51,15 @@ package=$(cat /out/package-path.txt)
 [[ -f $package ]]
 asset="yugabyte-${version}-el9-x86_64.tar.gz"
 mv -- "$package" "/out/assets/$asset"
-python3 - "$source_sha" "$base_version" "$build_number" "$asset" "$RELEASE_TAG" "$build_args" <<'PY'
+python3 - "$source_sha" "$base_version" "$build_number" "$asset" "$RELEASE_TAG" \
+  "$build_args" "$thirdparty_url" <<'PY'
 import json
 import pathlib
 import sys
 
-sha, version, build_number, asset, release_tag, build_args = sys.argv[1:]
+sha, version, build_number, asset, release_tag, build_args, thirdparty_url = sys.argv[1:]
+if not thirdparty_url:
+    thirdparty_url = pathlib.Path('build/latest/thirdparty_url.txt').read_text().strip()
 metadata = json.loads(pathlib.Path('build/latest/version_metadata.json').read_text())
 assert metadata['git_hash'] == sha, metadata
 assert metadata['version_number'] == version, metadata
@@ -61,7 +70,7 @@ manifest = {
     'asset': asset,
     'build_os': 'almalinux:9',
     'build_args': build_args,
-    'thirdparty_url': pathlib.Path('build/latest/thirdparty_url.txt').read_text().strip(),
+    'thirdparty_url': thirdparty_url,
     'version_metadata': metadata,
 }
 pathlib.Path('/out/assets/build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

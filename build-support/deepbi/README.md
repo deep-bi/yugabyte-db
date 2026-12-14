@@ -7,10 +7,9 @@ Set `release_tag` to an existing Git tag. The workflow builds that commit on
 AlmaLinux 9 with Clang 21 and PAM, using the package version from `version.txt`.
 
 - `full_lto` enables full LTO and adds 32 GiB of swap on the runner. The default
-  build uses dynamic linking. Before the first full-LTO build for a dependency
-  revision, run **DeepBI EL9 full-LTO dependencies** with the database tag. It
-  publishes the AlmaLinux 9 Clang 21 archive and checksum as a prerelease in
-  this repository. Tags with the same dependency revision reuse that archive.
+  build uses dynamic linking. The build job restores the pinned AlmaLinux 9
+  Clang 21 dependencies from the Actions cache. On a cache miss it compiles
+  them, verifies the archive, and saves it before starting the database build.
   The tagged PAM linker check must allow EL9's `libeconf` dependency.
 - `publish_release` creates a new GitHub Release after the Rocky 9 smoke test
   passes and the workflow rechecks the tag. Use a tag that has no GitHub Release
@@ -40,9 +39,8 @@ The C++ shards split the long `pgwrapper_pg_vector_index-test` by case.
   connection failures select Google's Central mirror. Maven runs `validate`
   before C++ compilation. Java shards reuse the build's Maven settings.
 - For memory or disk pressure, check `resources.log` in the build or shard
-  diagnostics. For full-LTO link errors, check the selected third-party archive.
-  For full LTO, check that the dependency prerelease exists for the database
-  tag's pinned third-party revision.
+  diagnostics. For full-LTO dependency failures, check the **Build full-LTO
+  dependencies** step or the archive checksum in `build.log`.
 - For test failures, open the shard's `test.log` and CTest or Surefire reports.
   For package smoke failures, check `smoke.log` and `daemon-logs/` in the
   Rocky 9 diagnostics. Diagnostic artifacts are retained for seven days.
