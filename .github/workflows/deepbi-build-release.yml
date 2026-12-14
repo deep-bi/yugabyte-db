@@ -39,6 +39,7 @@ jobs:
     env:
       FULL_LTO: ${{ toJSON(inputs.full_lto) }}
       MAVEN_CACHE_DIR: ${{ github.workspace }}/maven-repository
+      LOG_ARTIFACT: deepbi-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
       package_artifact_id: ${{ steps.package.outputs.artifact-id }}
@@ -89,7 +90,12 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
-          bash ci/build-support/deepbi/run.sh build source out 2>&1 | tee out/build.log
+          bash ci/build-support/deepbi/run.sh build source out > out/build.log 2>&1 || {
+            status=$?
+            tail -n 200 out/build.log
+            echo "See build.log in the $LOG_ARTIFACT artifact for the full build output."
+            exit "$status"
+          }
       - name: Prepare downloaded dependencies for caching
         if: ${{ !cancelled() && steps.maven-cache.outputs.cache-primary-key != '' }}
         run: |
@@ -117,7 +123,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: deepbi-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.LOG_ARTIFACT }}
           path: |
             out/*.log
             out/*.txt
@@ -127,6 +133,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      LOG_ARTIFACT: deepbi-rocky9-logs-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -141,12 +149,17 @@ jobs:
         timeout-minutes: 20
         run: |
           mkdir -p out
-          bash ci/build-support/deepbi/run.sh smoke package out 2>&1 | tee out/smoke.log
+          bash ci/build-support/deepbi/run.sh smoke package out > out/smoke.log 2>&1 || {
+            status=$?
+            tail -n 200 out/smoke.log
+            echo "See smoke.log in the $LOG_ARTIFACT artifact for the full smoke test output."
+            exit "$status"
+          }
       - name: Upload Rocky 9 diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: deepbi-rocky9-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.LOG_ARTIFACT }}
           path: out/
           retention-days: 7
 
