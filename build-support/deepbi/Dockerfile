@@ -28,7 +28,7 @@ USER ybci
 RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh && \
     sh /tmp/rustup.sh -y --profile minimal && rm /tmp/rustup.sh
 COPY build.sh prepare-tests.sh test-prebuilt.sh check_maven.sh check_reports.py maven-settings.xml \
-     select_cpp_tests.py /ci/
+     select_cpp_tests.py el9-lto-archive.sh /ci/
 WORKDIR /src
 
 FROM rockylinux:9 AS smoke
