@@ -82,7 +82,13 @@ jobs:
         env:
           THIRDPARTY_SHA: ${{ steps.lto.outputs.sha }}
           THIRDPARTY_NAME: ${{ steps.lto.outputs.name }}
-        run: bash ci/build-support/deepbi/build-el9-lto-dependencies.sh
+        run: |
+          bash ci/build-support/deepbi/build-el9-lto-dependencies.sh > out/lto-dependencies.log 2>&1 || {
+            status=$?
+            tail -n 200 out/lto-dependencies.log
+            echo "See lto-dependencies.log in the $LOG_ARTIFACT artifact for the full dependency build output."
+            exit "$status"
+          }
       - name: Save full-LTO dependencies
         if: inputs.full_lto && steps.lto-cache.outputs.cache-hit != 'true' && steps.lto-cache.outputs.cache-primary-key != ''
         uses: actions/cache/save@v5

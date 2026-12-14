@@ -39,8 +39,10 @@ The C++ shards split the long `pgwrapper_pg_vector_index-test` by case.
   connection failures select Google's Central mirror. Maven runs `validate`
   before C++ compilation. Java shards reuse the build's Maven settings.
 - For memory or disk pressure, check `resources.log` in the build or shard
-  diagnostics. For full-LTO dependency failures, check the **Build full-LTO
-  dependencies** step or the archive checksum in `build.log`.
+  diagnostics. For full-LTO dependency build failures, the **Build full-LTO
+  dependencies** step shows the last 200 lines. The build diagnostics contain
+  the full `lto-dependencies.log`. Check `build.log` for archive checksum
+  failures during the database build.
 - For test failures, open the shard's `test.log` and CTest or Surefire reports.
   For package smoke failures, check `smoke.log` and `daemon-logs/` in the
   Rocky 9 diagnostics. Diagnostic artifacts are retained for seven days.
