@@ -57,6 +57,9 @@ class WebCallbackRegistry {
 
     // The URI where we were pointing, for potential redirects.
     std::string redirect_uri;
+
+    // Whether the webserver authenticated this request against its password file.
+    bool authenticated = false;
   };
 
   struct WebResponse {

@@ -253,7 +253,8 @@ class MasterPathHandlers {
   }
 
   void RedirectToLeader(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
-  Result<std::string> GetLeaderAddress(const Webserver::WebRequest& req);
+  Result<std::string> FetchLeaderPageWithServiceAccount(const Webserver::WebRequest& req);
+  Result<std::string> GetLeaderAddress(const Webserver::WebRequest& req, const char* protocol);
   void RootHandler(const Webserver::WebRequest& req,
                    Webserver::WebResponse* resp);
   void HandleTabletServers(const Webserver::WebRequest& req,

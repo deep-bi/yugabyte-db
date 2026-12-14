@@ -89,6 +89,19 @@ Status EasyCurl::FetchURL(
   return DoRequest(url, std::nullopt, std::nullopt, timeout_sec, buf, headers);
 }
 
+Status EasyCurl::FetchHttpsWithDigestAuth(
+    const string& url, const string& ca_cert, const string& netrc_file,
+    faststring* dst, int64_t timeout_sec) {
+  EasyCurl curl;
+  curl.set_ca_cert(ca_cert);
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl.curl_, CURLOPT_PROTOCOLS_STR, "https")));
+  RETURN_NOT_OK(TranslateError(
+      curl_easy_setopt(curl.curl_, CURLOPT_NETRC_FILE, netrc_file.c_str())));
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl.curl_, CURLOPT_NETRC, CURL_NETRC_REQUIRED)));
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl.curl_, CURLOPT_HTTPAUTH, CURLAUTH_DIGEST)));
+  return curl.FetchURL(url, dst, timeout_sec);
+}
+
 Status EasyCurl::PostToURL(
     const string& url, const string& post_data, faststring* dst, int64_t timeout_sec) {
   return DoRequest(url, post_data, string("application/x-www-form-urlencoded"), timeout_sec, dst,

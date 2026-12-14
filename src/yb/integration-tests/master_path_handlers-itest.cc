@@ -69,13 +69,17 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/curl_util.h"
+#include "yb/util/env.h"
 #include "yb/util/json_document.h"
 #include "yb/util/monotime.h"
+#include "yb/util/path_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/result.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_tablespace_util.h"
+#include "yb/util/test_util.h"
 #include "yb/util/thread.h"
 #include "yb/util/tsan_util.h"
 
@@ -84,6 +88,7 @@
 DECLARE_int32(tserver_unresponsive_timeout_ms);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_string(TEST_master_extra_list_host_port);
+DECLARE_int32(TEST_nodes_per_cloud);
 DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_uint64(rpc_connection_timeout_ms);
 
@@ -630,6 +635,13 @@ TEST_F(MasterPathHandlersItest, TestMemTrackersJsonEndpoint) {
 
 class MultiMasterPathHandlersItest : public MasterPathHandlersItest {
  public:
+  void InitCluster() override {
+    // Keep the masters in one cloud so libcurl uses their bound loopback addresses.
+    // The mini-cluster's synthetic public DNS names resolve only in the RPC stack.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_nodes_per_cloud) = 100;
+    MasterPathHandlersItest::InitCluster();
+  }
+
   int num_masters() const override {
     return 3;
   }
@@ -644,7 +656,132 @@ TEST_F_EX(MasterPathHandlersItest, Forward, MultiMasterPathHandlersItest) {
     auto url = Format("http://$0/tablet-servers", cluster_->mini_master(i)->bound_http_addr());
     content.clear();
     ASSERT_OK(curl.FetchURL(url, &content));
+    ASSERT_STR_CONTAINS(content.ToString(), "<h2>Tablet Servers</h2>");
   }
+}
+
+class MasterWebForwardingTest : public YBTest {
+ protected:
+  void SetUp() override {
+    YBTest::SetUp();
+    const auto passwords = GetTestPath("htdigest");
+    // Digest verifiers for yugabyte:yugabyte and forwarder:service-password.
+    ASSERT_OK(WriteStringToFile(
+        env_.get(),
+        "yugabyte:YugabyteDB:0fbdc56fb215d4d2e29ff88863aa2da5\n"
+        "forwarder:YugabyteDB:5de05d02de9ca99d5d15e69ea4c530d4\n", passwords));
+    const auto certs = GetCertsDir();
+    const auto ca = JoinPathSegments(certs, "ca.crt");
+    opts_.num_tablet_servers = 0;
+    opts_.extra_master_flags = {
+        "--webserver_interface=127.0.0.2",
+        "--webserver_authentication_domain=YugabyteDB",
+        "--webserver_password_file=" + passwords,
+        "--webserver_certificate_file=" + JoinPathSegments(certs, "node.127.0.0.2.crt"),
+        "--webserver_private_key_file=" + JoinPathSegments(certs, "node.127.0.0.2.key"),
+        "--webserver_ca_certificate_file=" + ca};
+    curl_.set_ca_cert(ca);
+  }
+
+  std::string PageUrl(ExternalMaster* master, const char* path) {
+    return Format("https://$0$1", master->bound_http_hostport(), path);
+  }
+
+  Status EnableServiceAccount() {
+    opts_.extra_master_flags.push_back("--master_webserver_service_account_netrc=" + netrc_);
+    return WriteStringToFile(
+        env_.get(), "machine 127.0.0.2 login forwarder password service-password\n", netrc_);
+  }
+
+  const std::string netrc_ = GetTestPath("forwarder.netrc");
+  ExternalMiniClusterOptions opts_;
+  EasyCurl curl_;
+  faststring body_;
+};
+
+TEST_F(MasterWebForwardingTest, DigestThroughFollower) {
+  opts_.num_masters = 3;
+  ASSERT_OK(EnableServiceAccount());
+  ExternalMiniCluster cluster(opts_);
+  ASSERT_OK(cluster.Start());
+  const auto leader = ASSERT_RESULT(cluster.GetLeaderMasterIndex());
+  auto* follower = cluster.master((leader + 1) % cluster.num_masters());
+  const auto url = PageUrl(follower, "/tablet-replication");
+
+  ASSERT_EQ("Remote error: HTTP 401", curl_.FetchURL(url, &body_).ToString(false));
+  curl_.set_auth_creds("yugabyte", "yugabyte");
+  ASSERT_OK(curl_.FetchURL(url, &body_));
+  ASSERT_STR_CONTAINS(body_.ToString(), "<h3>Leaderless Tablets</h3>");
+  ASSERT_OK(curl_.FetchURL(PageUrl(follower, "/"), &body_));
+  ASSERT_STR_CONTAINS(body_.ToString(), "Replication Factor");
+  ASSERT_OK(curl_.FetchURL(PageUrl(follower, "/tablet-server-clocks"), &body_));
+  ASSERT_STR_CONTAINS(body_.ToString(), "Heartbeat RTT");
+
+  ASSERT_OK(WriteStringToFile(
+      env_.get(), "machine 127.0.0.2 login forwarder password wrong-password\n", netrc_));
+  ASSERT_EQ("Remote error: HTTP 503", curl_.FetchURL(url, &body_).ToString(false));
+  ASSERT_STR_CONTAINS(body_.ToString(), "Redirect to the leader master failed.");
+  ASSERT_OK(curl_.FetchURL(PageUrl(cluster.master(leader), "/tablet-replication"), &body_));
+}
+
+class MasterWebUnavailableTest : public MasterWebForwardingTest,
+                                 public ::testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATALS(MasterWebForwardingTest::SetUp());
+    if (GetParam()) {
+      ASSERT_OK(EnableServiceAccount());
+    }
+    curl_.set_auth_creds("yugabyte", "yugabyte");
+  }
+
+  void CheckUnavailable(ExternalMaster* master, const char* path, const std::string& legacy_error) {
+    SCOPED_TRACE(path);
+    const auto status = curl_.FetchURL(PageUrl(master, path), &body_);
+    if (GetParam()) {
+      ASSERT_EQ("Remote error: HTTP 503", status.ToString(false));
+      ASSERT_STR_CONTAINS(body_.ToString(), "Redirect to the leader master failed.");
+    } else {
+      ASSERT_OK(status);
+      ASSERT_STR_CONTAINS(body_.ToString(), legacy_error + "</h2>");
+    }
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(ServiceAccount, MasterWebUnavailableTest, ::testing::Bool());
+
+TEST_P(MasterWebUnavailableTest, UnreadyLeader) {
+  opts_.extra_master_flags.push_back("--emergency_repair_mode=true");
+  ExternalMiniCluster cluster(opts_);
+  ASSERT_OK(cluster.Start());
+  // Registration reports this master as the leader even though its catalog cannot serve the UI.
+  ASSERT_EQ(0, ASSERT_RESULT(cluster.GetLeaderMasterIndex()));
+  auto* master = cluster.master(0);
+  const std::string legacy_error = "Local master is not ready to serve this request";
+  CheckUnavailable(master, "/tablet-replication", legacy_error);
+  CheckUnavailable(master, "/api/v1/health-check", legacy_error);
+  ASSERT_EQ("Remote error: HTTP 503",
+            curl_.FetchURL(PageUrl(master, "/api/v1/is-leader"), &body_).ToString(false));
+  ASSERT_TRUE(body_.empty());
+}
+
+TEST_P(MasterWebUnavailableTest, NoLeader) {
+  opts_.num_masters = 0;
+  opts_.master_rpc_ports.clear();
+  ExternalMiniCluster cluster(opts_);
+  ASSERT_OK(cluster.Start());
+  auto shell = ASSERT_RESULT(cluster.StartShellMaster());
+  auto cleanup = ScopeExit([&] { shell->Shutdown(); });
+  // the RPC port is available before the catalog enters shell mode
+  ASSERT_EVENTUALLY([&] {
+    ServerEntryPB entry;
+    ASSERT_OK(master::GetMasterEntryForHosts(
+        &cluster.proxy_cache(), {shell->bound_rpc_hostport()}, 1s, &entry));
+    ASSERT_EQ(PeerRole::NON_PARTICIPANT, entry.role());
+  });
+
+  CheckUnavailable(shell.get(), "/tablet-replication",
+                   "Unable to locate leader master to redirect this request: /tablet-replication");
 }
 
 class TabletSplitMasterPathHandlersItest : public MasterPathHandlersItest {

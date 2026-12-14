@@ -113,6 +113,10 @@ DEFINE_RUNTIME_int32(
 DEFINE_RUNTIME_bool(master_webserver_require_https, false,
     "Require HTTPS when redirecting master UI requests to the leader.");
 
+DEFINE_NON_RUNTIME_string(master_webserver_service_account_netrc, "",
+    "Path to a netrc file with the service account used to fetch leader UI pages over HTTPS "
+    "for authenticated users. The account must be in each master's webserver password file.");
+
 DEFINE_test_flag(bool, master_ui_redirect_to_leader, true,
                  "Redirect master UI requests to the master leader");
 
@@ -308,11 +312,33 @@ void MasterPathHandlers::ZoneTabletCounts::operator+=(const ZoneTabletCounts& ot
   active_tablets_count += other.active_tablets_count;
 }
 
+Result<std::string> MasterPathHandlers::FetchLeaderPageWithServiceAccount(
+    const Webserver::WebRequest& req) {
+  SCHECK(req.authenticated, NotAuthorized, "Web request was not authenticated");
+  const auto url = VERIFY_RESULT(GetLeaderAddress(req, "https"));
+  faststring body;
+  RETURN_NOT_OK_PREPEND(EasyCurl::FetchHttpsWithDigestAuth(
+      url, FLAGS_webserver_ca_certificate_file, FLAGS_master_webserver_service_account_netrc,
+      &body, kCurlTimeoutSec), url);
+  return body.ToString();
+}
+
 // Retrieve the specified URL response from the leader master
 void MasterPathHandlers::RedirectToLeader(
     const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
   std::stringstream* output = &resp->output;
-  auto redirect_result = GetLeaderAddress(req);
+  if (!FLAGS_master_webserver_service_account_netrc.empty()) {
+    auto page = FetchLeaderPageWithServiceAccount(req);
+    if (page.ok()) {
+      *output << *page;
+    } else {
+      LOG(WARNING) << "Error forwarding master UI request: " << page.status();
+      resp->code = 503;
+      *output << "Redirect to the leader master failed.";
+    }
+    return;
+  }
+  auto redirect_result = GetLeaderAddress(req, GetProtocol());
   if (!redirect_result) {
     auto s = redirect_result.status();
     LOG(WARNING) << s.ToString();
@@ -337,7 +363,8 @@ void MasterPathHandlers::RedirectToLeader(
   *output << buf.ToString();
 }
 
-Result<std::string> MasterPathHandlers::GetLeaderAddress(const Webserver::WebRequest& req) {
+Result<std::string> MasterPathHandlers::GetLeaderAddress(
+    const Webserver::WebRequest& req, const char* protocol) {
   vector<ServerEntryPB> masters;
   Status s = master_->ListMasters(&masters);
   if (!s.ok()) {
@@ -357,6 +384,10 @@ Result<std::string> MasterPathHandlers::GetLeaderAddress(const Webserver::WebReq
     return STATUS(
         NotFound, "Unable to locate leader master to redirect this request: " + req.redirect_uri);
   }
+  // A Raft leader can still be unable to serve catalog requests (e.g. in emergency repair mode).
+  if (leader->instance_id().permanent_uuid() == master_->permanent_uuid()) {
+    return STATUS(ServiceUnavailable, "Local master is not ready to serve this request");
+  }
   auto& reg = leader->registration();
   auto http_broadcast_addresses = reg.broadcast_addresses();
   for (HostPortPB& host_port : http_broadcast_addresses) {
@@ -364,7 +395,7 @@ Result<std::string> MasterPathHandlers::GetLeaderAddress(const Webserver::WebReq
   }
   return Format(
       "$0://$1$2$3",
-      GetProtocol(),
+      protocol,
       HostPortPBToString(DesiredHostPort(
           http_broadcast_addresses,
           reg.http_addresses(),
@@ -3178,7 +3209,6 @@ void MasterPathHandlers::HandleCheckIfLeader(const Webserver::WebRequest& req,
                                               Webserver::WebResponse* resp) {
   std::stringstream *output = &resp->output;
   JsonWriter jw(output, JsonWriter::COMPACT);
-  jw.StartObject();
   {
     SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
 
@@ -3188,6 +3218,7 @@ void MasterPathHandlers::HandleCheckIfLeader(const Webserver::WebRequest& req,
       return;
     }
 
+    jw.StartObject();
     jw.String("STATUS");
     jw.String(Status().CodeAsString());
     jw.EndObject();

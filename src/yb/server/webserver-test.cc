@@ -114,6 +114,15 @@ TEST_F(WebserverTest, TestIndexPage) {
   ASSERT_STR_CONTAINS(buf_.ToString(), "Home");
 }
 
+TEST_F(WebserverTest, TestServiceUnavailableConnectionHeader) {
+  server_->RegisterPathHandler(
+      "/unavailable", "Unavailable",
+      [](const Webserver::WebRequest&, Webserver::WebResponse* resp) { resp->code = 503; });
+  curl_.set_return_headers(true);
+  ASSERT_EQ("Remote error: HTTP 503", curl_.FetchURL(url_ + "/unavailable", &buf_).ToString(false));
+  ASSERT_STR_CONTAINS(buf_.ToString(), "\r\nConnection: close\r\n");
+}
+
 TEST_F(WebserverTest, TestHSTSOnHttp) {
   // Default behaviour should not included HSTS flag.
   curl_.set_return_headers(true);
