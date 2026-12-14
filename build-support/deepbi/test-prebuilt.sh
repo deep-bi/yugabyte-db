@@ -57,7 +57,7 @@ elif [[ $suite != java ]]; then
         chronyc tracking && chronyc sourcestats || status=1
     fi
     ./yb_build.sh "${common[@]}" --skip-build --ctest-args \
-      "--parallel 1 -I /out/ctest-indices.txt --output-on-failure --no-tests=error --output-junit /out/ctest.xml" \
+      "--parallel 2 -I /out/ctest-indices.txt --output-on-failure --no-tests=error --output-junit /out/ctest.xml" \
       || status=1
   fi
   if [[ -n $split_test ]]; then
