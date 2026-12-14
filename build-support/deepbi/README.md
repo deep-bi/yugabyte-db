@@ -25,7 +25,8 @@ source commit before running tests.
 
 The default run checks the restored build with one C++ test and one Java method.
 Select `full_suite` to run 16 C++ shards and eight Java shards, up to four at a
-time. The C++ shards split the long `pgwrapper_pg_vector_index-test` by case.
+time. Each Java class runs in one Maven invocation on one shard.
+The C++ shards split the long `pgwrapper_pg_vector_index-test` by case.
 
 ## Troubleshooting
 

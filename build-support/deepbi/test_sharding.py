@@ -79,7 +79,9 @@ class ShardingTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
-        self.java_tests = [f'org.yb.TestShard#method{i:02d}[parameter {i}]' for i in range(17)]
+        self.java_classes = [f'org.yb.TestShard{i:02d}' for i in range(17)]
+        self.java_tests = [f'{cls}#{method}' for cls in self.java_classes
+                           for method in ('first', 'second[parameter 0]', 'second[parameter 1]')]
 
     def run_shard(self, suite, index=1, count=1, fail_cpp=False, fail_java=False,
                   java_tests=None, source_sha='fixture-source-sha',
@@ -143,11 +145,11 @@ if '--ctest-args' in args:
     sys.exit(subprocess.call(['ctest', '--test-dir', 'build/latest', '-j4', '--verbose'] +
                             shlex.split(args[args.index('--ctest-args') + 1])))
 if '--java-test' in args:
-    method = args[args.index('--java-test') + 1]
-    if os.environ.get('FAIL_JAVA') == method:
+    selector = args[args.index('--java-test') + 1]
+    if os.environ.get('FAIL_JAVA') == selector:
         sys.exit(1)
-    test_class, test_method = method.split('#')
-    reports = pathlib.Path('java/module/target') / f'surefire-reports_{test_class}__{test_method}'
+    test_class = selector.partition('#')[0]
+    reports = pathlib.Path('java/module/target') / ('surefire-reports_' + selector.replace('#', '__'))
     reports.mkdir(parents=True, exist_ok=True)
     report = reports / f'TEST-{test_class}.xml'
     if 'YB_TEST_ARTIFACT_LIST_PATH' in os.environ:
@@ -157,7 +159,7 @@ if '--java-test' in args:
     if os.environ['WRITE_JAVA_REPORT'] == '0':
         sys.exit(0)
     suite = ET.Element('testsuite')
-    ET.SubElement(suite, 'testcase', name=method)
+    ET.SubElement(suite, 'testcase', name=selector)
     ET.ElementTree(suite).write(report)
 ''')
         builder.chmod(0o755)
@@ -166,7 +168,7 @@ if '--java-test' in args:
         runner.write_text(container_script(runner.name, source, output, ci))
         env = dict(os.environ, HOME=str(root), PATH=f'{tools}:{os.environ["PATH"]}', TEST_SUITE=suite,
                    TEST_SHARD_INDEX=str(index), TEST_SHARD_COUNT=str(count),
-                   FAIL_JAVA=self.java_tests[0] if fail_java else '', FAIL_VECTOR=str(int(fail_vector)),
+                   FAIL_JAVA=self.java_classes[0] if fail_java else '', FAIL_VECTOR=str(int(fail_vector)),
                    WRITE_JAVA_REPORT=str(int(write_java_report)))
         result = subprocess.run(['bash', str(runner)], env=env, capture_output=True,
                                 text=True, timeout=30)
@@ -267,17 +269,17 @@ if '--java-test' in args:
                          [vector])
         self.assertEqual(len(calls), 1)
 
-    def test_java_shards_cover_every_unique_method_once(self):
+    def test_java_shards_cover_every_unique_class_once(self):
         executed = []
         for shard in range(1, 9):
             result, output, calls = self.run_shard('java', shard, 8)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             selected = (output / 'java-test-list-shard.txt').read_text().splitlines()
             self.assertEqual([call[-3:] for call in calls],
-                             [['--java-test', method, '--skip-build'] for method in selected])
+                             [['--java-test', cls, '--skip-build'] for cls in selected])
             self.assertFalse(any('--ctest-args' in call for call in calls))
             executed.extend(selected)
-        self.assertEqual(collections.Counter(executed), collections.Counter(self.java_tests))
+        self.assertEqual(collections.Counter(executed), collections.Counter(self.java_classes))
 
     def test_broken_chrony_still_collects_cpp_results(self):
         names = ['util_net_util-test', 'other_test']
@@ -286,10 +288,10 @@ if '--java-test' in args:
         executed = [case.get('name') for case in ET.parse(output / 'ctest.xml').iter('testcase')]
         self.assertCountEqual(executed, names)
 
-    def test_java_failure_does_not_skip_remaining_methods_or_pass_the_job(self):
+    def test_java_failure_does_not_skip_remaining_classes_or_pass_the_job(self):
         result, _, calls = self.run_shard('java', fail_java=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(sum('--java-test' in call for call in calls), len(self.java_tests))
+        self.assertEqual(sum('--java-test' in call for call in calls), len(self.java_classes))
 
     def test_empty_shards_fail(self):
         for suite in ('cpp', 'java'):

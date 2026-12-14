@@ -79,7 +79,7 @@ if [[ $suite == probe ]]; then
 else
   [[ -s build/latest/java_test_list.txt ]]
   cp build/latest/java_test_list.txt /out/java-test-list.txt
-  sed '/^[[:space:]]*$/d' /out/java-test-list.txt | LC_ALL=C sort -u \
+  sed -e '/^[[:space:]]*$/d' -e 's/#.*//' /out/java-test-list.txt | LC_ALL=C sort -u \
     > /out/java-test-list-sorted.txt
   awk -v shard="$shard" -v count="$shard_count" '(NR - 1) % count == shard - 1' \
     /out/java-test-list-sorted.txt > /out/java-test-list-shard.txt
@@ -89,9 +89,9 @@ fi
 YB_TEST_ARTIFACT_LIST_PATH=$(mktemp)
 export YB_TEST_ARTIFACT_LIST_PATH
 trap 'rm -f "$YB_TEST_ARTIFACT_LIST_PATH"' EXIT
-while IFS= read -r test_method; do
+while IFS= read -r java_test; do
   # --java-test enables the Java build, so --skip-build must follow it
-  ./yb_build.sh "${common[@]}" --java-test "$test_method" --skip-build || status=1
+  ./yb_build.sh "${common[@]}" --java-test "$java_test" --skip-build || status=1
 done < /out/java-test-list-shard.txt
 python3 /ci/check_reports.py "$YB_TEST_ARTIFACT_LIST_PATH" || status=1
 exit "$status"
