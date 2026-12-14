@@ -64,6 +64,6 @@ docker run --rm --init --name "$run_name" --shm-size=1g \
   --ulimit core=0 --ulimit nofile=65536:65536 \
   -v "$source_dir:/src:$mount_mode" -v "$output_dir:/out" \
   "${maven_mount[@]}" \
-  -e RELEASE_TAG -e SOURCE_SHA -e FULL_LTO -e GITHUB_REPOSITORY \
+  -e RELEASE_TAG -e SOURCE_SHA -e FULL_LTO \
   -e TEST_SUITE -e TEST_SHARD_INDEX -e TEST_SHARD_COUNT \
   "$run_name" /usr/bin/time -v -o /out/time.txt bash "/ci/$mode.sh"

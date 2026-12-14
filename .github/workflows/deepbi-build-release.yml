@@ -33,17 +33,7 @@ defaults:
     shell: bash
 
 jobs:
-  lto_dependencies:
-    if: inputs.full_lto
-    uses: ./.github/workflows/deepbi-el9-lto-dependencies.yml
-    with:
-      release_tag: ${{ inputs.release_tag }}
-    permissions:
-      contents: write
-
   build:
-    needs: lto_dependencies
-    if: ${{ !cancelled() && (!inputs.full_lto || needs.lto_dependencies.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -54,19 +44,12 @@ jobs:
       source_sha: ${{ steps.source.outputs.sha }}
       package_artifact_id: ${{ steps.package.outputs.artifact-id }}
     steps:
-      - name: Prepare runner disk and swap
+      - name: Prepare runner disk
         run: |
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
           mkdir -p out
           df -h | tee out/disk-before.txt
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          if [[ "$FULL_LTO" == true ]]; then
-            swap_file=$(sudo mktemp /var/tmp/yb-release.swap.XXXXXXXX)
-            sudo dd if=/dev/zero of="$swap_file" bs=1M count=32768 status=none
-            sudo mkswap "$swap_file"
-            sudo swapon "$swap_file"
-            swapon --show
-          fi
           df -h | tee out/disk-after.txt
       - name: Check out workflow tools
         uses: actions/checkout@v7
@@ -80,6 +63,40 @@ jobs:
           ref: refs/tags/${{ inputs.release_tag }}
           path: source
           persist-credentials: false
+      - name: Read pinned full-LTO dependency revision
+        if: inputs.full_lto
+        id: lto
+        run: |
+          source ci/build-support/deepbi/el9-lto-archive.sh source/build-support/thirdparty_archives.yml
+          echo "name=$thirdparty_name" >> "$GITHUB_OUTPUT"
+          echo "sha=$thirdparty_sha" >> "$GITHUB_OUTPUT"
+      - name: Restore full-LTO dependencies
+        if: inputs.full_lto
+        id: lto-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: out/lto-dependencies
+          key: ${{ steps.lto.outputs.name }}-${{ hashFiles('ci/build-support/deepbi/build-el9-lto-dependencies.sh') }}
+      - name: Build full-LTO dependencies
+        if: inputs.full_lto && steps.lto-cache.outputs.cache-hit != 'true'
+        env:
+          THIRDPARTY_SHA: ${{ steps.lto.outputs.sha }}
+          THIRDPARTY_NAME: ${{ steps.lto.outputs.name }}
+        run: bash ci/build-support/deepbi/build-el9-lto-dependencies.sh
+      - name: Save full-LTO dependencies
+        if: inputs.full_lto && steps.lto-cache.outputs.cache-hit != 'true' && steps.lto-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v5
+        with:
+          path: out/lto-dependencies
+          key: ${{ steps.lto-cache.outputs.cache-primary-key }}
+      - name: Prepare swap for full-LTO linking
+        if: inputs.full_lto
+        run: |
+          swap_file=$(sudo mktemp /var/tmp/yb-release.swap.XXXXXXXX)
+          sudo dd if=/dev/zero of="$swap_file" bs=1M count=32768 status=none
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
+          swapon --show
       - name: Restore Maven dependencies
         id: maven-cache
         uses: actions/cache/restore@v5
@@ -141,7 +158,6 @@ jobs:
 
   smoke:
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -175,7 +191,7 @@ jobs:
           retention-days: 7
 
   release:
-    if: ${{ !cancelled() && inputs.publish_release && needs.smoke.result == 'success' }}
+    if: inputs.publish_release
     needs: [build, smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
