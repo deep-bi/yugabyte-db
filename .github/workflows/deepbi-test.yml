@@ -1,13 +1,8 @@
 name: DeepBI tests
-run-name: ${{ inputs.full_suite && 'Full source tests' || 'Test bundle trial' }} on ${{ github.ref_name }}
+run-name: Full source tests on ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
-    inputs:
-      full_suite:
-        description: Run all C++ and Java shards instead of testing the bundle on one runner
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -52,13 +47,11 @@ jobs:
       - name: Select test shards
         id: shards
         shell: python
-        env:
-          FULL_SUITE: ${{ toJSON(inputs.full_suite) }}
         run: |
           import json
           import os
 
-          counts = {"cpp": 16, "java": 8} if os.environ["FULL_SUITE"] == "true" else {"probe": 1}
+          counts = {"cpp": 16, "java": 8}
           shards = [
               {"suite": suite, "shard": index, "count": count}
               for suite, count in counts.items()
@@ -140,7 +133,6 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           path: bundle
-          merge-multiple: true
       - name: Verify and unpack test bundle
         env:
           BUNDLE_SHA256: ${{ needs.build.outputs.sha256 }}

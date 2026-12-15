@@ -42,7 +42,7 @@ if [[ ${FULL_LTO:-false} == true ]]; then
 fi
 build_args="--clang21 $lto_flag --with-pam -j4"
 YB_RELEASE_BUILD_NUMBER="$build_number" ./yb_release \
-  --force --build release \
+  --force \
   --save_release_path_to_file /out/package-path.txt \
   --build_args="$build_args"
 

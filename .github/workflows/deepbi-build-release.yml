@@ -1,19 +1,15 @@
 name: DeepBI build and release
-run-name: Build ${{ inputs.release_tag }} on EL9
+run-name: Build and release ${{ inputs.release_tag }} on EL9
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing Git tag to build
+        description: Existing Git tag to build and publish as a new GitHub Release
         required: true
         type: string
       full_lto:
         description: Enable full link-time optimization
-        type: boolean
-        default: false
-      publish_release:
-        description: Publish a new GitHub Release after the Rocky 9 package tests pass
         type: boolean
         default: false
       prerelease:
@@ -197,7 +193,6 @@ jobs:
           retention-days: 7
 
   release:
-    if: inputs.publish_release
     needs: [build, smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -256,7 +251,6 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          target_commitish: ${{ github.sha }}
           tag_name: ${{ inputs.release_tag }}
           prerelease: ${{ inputs.prerelease }}
           name: ${{ steps.verify.outputs.name }}

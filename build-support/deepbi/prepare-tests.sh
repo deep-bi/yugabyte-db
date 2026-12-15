@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd /src
-common=(release --clang21 --with-pam --with-odyssey -j4)
+common=(release --clang21 --with-pam -j4)
 source_sha=$(git rev-parse HEAD)
 rm -f build/test-source-sha.txt
 # resolve Maven build extensions before spending time on C++ compilation
 bash /ci/check_maven.sh
 ./yb_build.sh "${common[@]}" --collect-java-tests
 # initdb must complete before invoking tests
-./yb_build.sh "${common[@]}" initdb --skip-java
+./yb_build.sh "${common[@]}" initdb
 grep -Eq '^#define[[:space:]]+USE_PAM[[:space:]]+1$' \
   build/latest/postgres/include/server/pg_config.h
 

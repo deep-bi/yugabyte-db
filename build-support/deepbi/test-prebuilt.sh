@@ -4,7 +4,7 @@ suite=$TEST_SUITE
 shard=$TEST_SHARD_INDEX
 shard_count=$TEST_SHARD_COUNT
 case "$suite" in
-  cpp|java|probe) ;;
+  cpp|java) ;;
   *) echo "Unknown test suite: $suite" >&2; exit 2 ;;
 esac
 if [[ ! $shard =~ ^[1-9][0-9]*$ || ! $shard_count =~ ^[1-9][0-9]*$ ]] ||
@@ -18,7 +18,7 @@ export YB_TEST_ULIMIT_CORE=0
 git rev-parse HEAD > /out/source-sha.txt
 printf '%s\n' "$suite" > /out/test-suite.txt
 printf '%s/%s\n' "$shard" "$shard_count" > /out/test-shard.txt
-common=(release --clang21 --with-pam --with-odyssey -j4)
+common=(release --clang21 --with-pam -j4)
 cmp /out/source-sha.txt build/test-source-sha.txt
 
 run_vector_shard() {
@@ -40,11 +40,7 @@ run_vector_shard() {
 }
 
 status=0
-if [[ $suite == probe ]]; then
-  cpp_test=ann_methods_index_merge-test
-  ./yb_build.sh "${common[@]}" --skip-build --ctest-args \
-    "-R ^$cpp_test$ --no-tests=error --output-on-failure --output-junit /out/ctest.xml" || status=1
-elif [[ $suite != java ]]; then
+if [[ $suite == cpp ]]; then
   ctest --test-dir build/latest --show-only=json-v1 > /out/ctest-tests.json
   vector_binary=pg_vector_index-test
   split_test=$(python3 /ci/select_cpp_tests.py ctest /out/ctest-tests.json "$shard" "$shard_count" \
@@ -63,28 +59,17 @@ elif [[ $suite != java ]]; then
   if [[ -n $split_test ]]; then
     run_vector_shard "$split_test" "$vector_binary" || status=1
   fi
-fi
-
-if [[ $suite == cpp ]]; then
   exit "$status"
 fi
+
 cp build/maven-settings.xml "$HOME/.m2/settings.xml"
-if [[ $suite == probe ]]; then
-  java_test='org.yb.pgsql.TestPgSelect#testWhereClause'
-  if ! grep -Fxq "$java_test" build/latest/java_test_list.txt; then
-    echo "Java probe missing from collected tests: $java_test" >&2
-    exit 1
-  fi
-  printf '%s\n' "$java_test" > /out/java-test-list-shard.txt
-else
-  [[ -s build/latest/java_test_list.txt ]]
-  cp build/latest/java_test_list.txt /out/java-test-list.txt
-  sed -e '/^[[:space:]]*$/d' -e 's/#.*//' /out/java-test-list.txt | LC_ALL=C sort -u \
-    > /out/java-test-list-sorted.txt
-  awk -v shard="$shard" -v count="$shard_count" '(NR - 1) % count == shard - 1' \
-    /out/java-test-list-sorted.txt > /out/java-test-list-shard.txt
-  [[ -s /out/java-test-list-shard.txt ]]
-fi
+[[ -s build/latest/java_test_list.txt ]]
+cp build/latest/java_test_list.txt /out/java-test-list.txt
+sed -e '/^[[:space:]]*$/d' -e 's/#.*//' /out/java-test-list.txt | LC_ALL=C sort -u \
+  > /out/java-test-list-sorted.txt
+awk -v shard="$shard" -v count="$shard_count" '(NR - 1) % count == shard - 1' \
+  /out/java-test-list-sorted.txt > /out/java-test-list-shard.txt
+[[ -s /out/java-test-list-shard.txt ]]
 
 YB_TEST_ARTIFACT_LIST_PATH=$(mktemp)
 export YB_TEST_ARTIFACT_LIST_PATH
