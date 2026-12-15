@@ -697,6 +697,37 @@ class MasterWebForwardingTest : public YBTest {
   faststring body_;
 };
 
+TEST_F(MasterWebForwardingTest, DigestChallengeParameters) {
+  const auto header = ASSERT_RESULT(master::LeaderDigestHeader(
+      R"(digest NONCE="abc+/=,123", algorithm=MD5, opaque="a\"b", )"
+      R"(realm = "YugabyteDB", qop="auth-int, auth")",
+      "/tablet-replication?raw", "forwarder", GetTestPath("htdigest")));
+  ASSERT_STR_CONTAINS(header, R"(nonce="abc+/=,123")");
+  ASSERT_STR_CONTAINS(header, "algorithm=MD5");
+  ASSERT_STR_CONTAINS(header, R"(opaque="a\"b")");
+  ASSERT_STR_CONTAINS(header, "qop=auth,");
+}
+
+TEST_F(MasterWebForwardingTest, RejectUnsupportedDigestChallenge) {
+  for (const auto* challenge : {
+           R"(Basic realm="YugabyteDB")",
+           R"(Digest realm="YugabyteDB", nonce="abc", qop=auth, algorithm=SHA-256)",
+           R"(Digest realm="YugabyteDB", nonce="abc", qop=auth-int)",
+           R"(Digest realm="YugabyteDB", nonce="abc", qop="auth/int")",
+           R"(Digest realm="YugabyteDB", nonce="abc", qop="auth, auth/int")",
+           R"(Digest realm="YugabyteDB", qop=auth)",
+           R"(Digest realm="YugabyteDB", nonce="abc", NONCE="def", qop=auth)",
+           R"(Digest realm="YugabyteDB", qop=auth, nonce="unterminated)",
+           "Digest realm=\"YugabyteDB\", qop=auth, nonce=\"a\rb\"",
+       }) {
+    SCOPED_TRACE(challenge);
+    auto result = master::LeaderDigestHeader(
+        challenge, "/tablet-replication?raw", "forwarder", GetTestPath("htdigest"));
+    ASSERT_FALSE(result.ok());
+    ASSERT_TRUE(result.status().IsNotAuthorized()) << result.status();
+  }
+}
+
 TEST_F(MasterWebForwardingTest, DigestThroughFollower) {
   opts_.num_masters = 3;
   EnableServiceAccount();

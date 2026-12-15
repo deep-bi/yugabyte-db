@@ -42,8 +42,10 @@
 #include <memory>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 
+#include <boost/beast/http/rfc7230.hpp>
 #include <boost/date_time/posix_time/time_formatters.hpp>
 #include <squeasel.h>
 
@@ -175,36 +177,48 @@ Result<std::string> ReadServiceAccountHash(
   return STATUS(NotFound, "No webserver password entry for the service account in this realm");
 }
 
-Result<std::string> LeaderDigestHeader(
-    const std::string& challenge, const std::string& uri, const std::string& password_file) {
-  // Squeasel challenges with MD5, qop=auth and a decimal nonce.
-  static const std::regex kChallenge(
-      R"re(Digest qop="auth", realm="([^":\\[:cntrl:]]{1,255})", nonce="([0-9]{1,20})")re");
-  std::smatch match;
-  SCHECK(std::regex_match(challenge, match, kChallenge), NotAuthorized,
-         "Unsupported leader Digest challenge");
-  const auto realm = match[1].str();
-  const auto nonce = match[2].str();
-  const auto& username = FLAGS_master_webserver_service_account;
-  SCHECK(username.find(':') == std::string::npos && !std::ranges::any_of(username, ascii_iscntrl) &&
-         !std::ranges::any_of(uri, ascii_iscntrl), InvalidArgument,
-         "Invalid Digest username or URI");
-  const auto ha1 = VERIFY_RESULT(ReadServiceAccountHash(password_file, username, realm));
-  unsigned char random[16];
-  SCHECK(RAND_bytes(random, sizeof(random)) == 1, InternalError, "Cannot generate a Digest nonce");
-  std::string cnonce;
-  b2a_hex(random, &cnonce, sizeof(random));
-  char ha2[33];
-  char response[33];
-  sq_md5(ha2, "GET:", uri.c_str(), static_cast<const char*>(nullptr));
-  sq_md5(response, ha1.c_str(), ":", nonce.c_str(), ":00000001:", cnonce.c_str(), ":auth:", ha2,
-         static_cast<const char*>(nullptr));
-  std::ostringstream header;
-  header << "Authorization: Digest username=" << std::quoted(username)
-         << ", realm=" << std::quoted(realm) << ", nonce=" << std::quoted(nonce)
-         << ", uri=" << std::quoted(uri) << ", qop=auth, nc=00000001, cnonce="
-         << std::quoted(cnonce) << ", response=" << std::quoted(response);
-  return header.str();
+std::string ReadHttpToken(std::istream& input) {
+  constexpr std::string_view kPunctuation = "!#$%&'*+-.^_`|~";
+  std::string token;
+  for (int c = input.peek(); c != std::istream::traits_type::eof(); c = input.peek()) {
+    if (!ascii_isalnum(c) && !kPunctuation.contains(static_cast<char>(c))) {
+      break;
+    }
+    token.push_back(static_cast<char>(input.get()));
+  }
+  return token;
+}
+
+Result<std::map<std::string, std::string>> ParseDigestParameters(const std::string& challenge) {
+  constexpr auto kMalformed = "Malformed leader Digest challenge";
+  SCHECK(std::ranges::none_of(challenge, [](char c) { return c != '\t' && ascii_iscntrl(c); }),
+         NotAuthorized, kMalformed);
+  std::istringstream input(challenge);
+  std::string scheme;
+  input >> scheme;
+  SCHECK(boost::beast::iequals(scheme, "Digest"), NotAuthorized, "Expected a Digest challenge");
+
+  std::map<std::string, std::string> params;
+  for (;;) {
+    input >> std::ws;
+    auto name = ReadHttpToken(input);
+    SCHECK(!name.empty() && (input >> std::ws).get() == '=', NotAuthorized, kMalformed);
+    input >> std::ws;
+    std::string value;
+    if (input.peek() == '"') {
+      SCHECK(input >> std::quoted(value), NotAuthorized, kMalformed);
+    } else {
+      value = ReadHttpToken(input);
+      SCHECK(!value.empty(), NotAuthorized, kMalformed);
+    }
+    SCHECK(params.emplace(ToLowerCase(name), std::move(value)).second, NotAuthorized,
+           "Duplicate leader Digest parameter");
+    input >> std::ws;
+    if (input.eof()) {
+      return params;
+    }
+    SCHECK(input.get() == ',', NotAuthorized, kMalformed);
+  }
 }
 
 std::optional<HostPortPB> GetPublicHttpHostPort(const ServerRegistrationPB& registration) {
@@ -372,6 +386,47 @@ void MasterPathHandlers::ZoneTabletCounts::operator+=(const ZoneTabletCounts& ot
   active_tablets_count += other.active_tablets_count;
 }
 
+Result<std::string> LeaderDigestHeader(
+    const std::string& challenge, const std::string& uri, const std::string& username,
+    const std::string& password_file) {
+  auto params = VERIFY_RESULT(ParseDigestParameters(challenge));
+  const auto& realm = params["realm"];
+  const auto& nonce = params["nonce"];
+  SCHECK(!realm.empty() && realm.find(':') == std::string::npos && !nonce.empty(), NotAuthorized,
+         "Invalid leader Digest realm or nonce");
+  const auto algorithm = params.find("algorithm");
+  const boost::beast::http::opt_token_list qop(params["qop"]);
+  SCHECK(boost::beast::http::validate_list(qop), NotAuthorized, "Malformed leader Digest qop list");
+  SCHECK((algorithm == params.end() || boost::beast::iequals(algorithm->second, "MD5")) &&
+         std::ranges::any_of(qop, [](auto token) { return boost::beast::iequals(token, "auth"); }),
+         NotAuthorized, "Unsupported leader Digest challenge");
+  SCHECK(username.find(':') == std::string::npos && !std::ranges::any_of(username, ascii_iscntrl) &&
+         !std::ranges::any_of(uri, ascii_iscntrl), InvalidArgument,
+         "Invalid Digest username or URI");
+  const auto ha1 = VERIFY_RESULT(ReadServiceAccountHash(password_file, username, realm));
+  unsigned char random[16];
+  SCHECK(RAND_bytes(random, sizeof(random)) == 1, InternalError, "Cannot generate a Digest nonce");
+  std::string cnonce;
+  b2a_hex(random, &cnonce, sizeof(random));
+  char ha2[33];
+  char response[33];
+  sq_md5(ha2, "GET:", uri.c_str(), static_cast<const char*>(nullptr));
+  sq_md5(response, ha1.c_str(), ":", nonce.c_str(), ":00000001:", cnonce.c_str(), ":auth:", ha2,
+         static_cast<const char*>(nullptr));
+  std::ostringstream header;
+  header << "Authorization: Digest username=" << std::quoted(username)
+         << ", realm=" << std::quoted(realm) << ", nonce=" << std::quoted(nonce)
+         << ", uri=" << std::quoted(uri) << ", qop=auth, nc=00000001, cnonce="
+         << std::quoted(cnonce) << ", response=" << std::quoted(response);
+  if (algorithm != params.end()) {
+    header << ", algorithm=" << algorithm->second;
+  }
+  if (auto opaque = params.find("opaque"); opaque != params.end()) {
+    header << ", opaque=" << std::quoted(opaque->second);
+  }
+  return header.str();
+}
+
 Result<std::string> MasterPathHandlers::FetchLeaderPageWithServiceAccount(
     const Webserver::WebRequest& req) {
   SCHECK(req.authenticated, NotAuthorized, "Web request was not authenticated");
@@ -381,7 +436,8 @@ Result<std::string> MasterPathHandlers::FetchLeaderPageWithServiceAccount(
   const auto deadline = CoarseMonoClock::now() + std::chrono::seconds(kCurlTimeoutSec);
   const auto challenge = VERIFY_RESULT(curl.FetchHttpsAuthChallenge(url, kCurlTimeoutSec));
   const auto header = VERIFY_RESULT(LeaderDigestHeader(
-      challenge, LeaderRequestTarget(req), master_->opts().webserver_opts.password_file));
+      challenge, LeaderRequestTarget(req), FLAGS_master_webserver_service_account,
+      master_->opts().webserver_opts.password_file));
   const auto remaining = std::chrono::ceil<std::chrono::seconds>(deadline - CoarseMonoClock::now());
   SCHECK(remaining.count() > 0, TimedOut, "Timed out authenticating to the leader");
   faststring body;
