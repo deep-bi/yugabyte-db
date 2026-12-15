@@ -72,10 +72,8 @@ class EasyCurl {
       int64_t timeout_sec = kDefaultTimeoutSec,
       const std::vector<std::string>& headers = {});
 
-  // Fetch over HTTPS with Digest credentials from a netrc file. Redirects are disabled.
-  static Status FetchHttpsWithDigestAuth(
-      const std::string& url, const std::string& ca_cert, const std::string& netrc_file,
-      faststring* dst, int64_t timeout_sec);
+  // Read WWW-Authenticate from an HTTPS 401 response.
+  Result<std::string> FetchHttpsAuthChallenge(const std::string& url, int64_t timeout_sec);
 
   // Issue an HTTP POST to the given URL with the given data.
   // Returns results in 'dst' as above.
@@ -127,7 +125,7 @@ class EasyCurl {
   Status DoRequest(
       const std::string& url, const std::optional<const std::string>& post_data,
       const std::optional<const std::string>& content_type, int64_t timeout_sec, faststring* dst,
-      const std::vector<std::string>& headers = {});
+      const std::vector<std::string>& headers = {}, int expected_code = 200);
 
   CURL* curl_;
   // Whether to return the HTTP headers with the response.

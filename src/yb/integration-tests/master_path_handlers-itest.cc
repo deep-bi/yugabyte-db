@@ -662,14 +662,15 @@ TEST_F_EX(MasterPathHandlersItest, Forward, MultiMasterPathHandlersItest) {
 
 class MasterWebForwardingTest : public YBTest {
  protected:
+  static constexpr char kUserEntry[] = "yugabyte:YugabyteDB:0fbdc56fb215d4d2e29ff88863aa2da5\n";
+
   void SetUp() override {
     YBTest::SetUp();
     const auto passwords = GetTestPath("htdigest");
-    // Digest verifiers for yugabyte:yugabyte and forwarder:service-password.
     ASSERT_OK(WriteStringToFile(
-        env_.get(),
-        "yugabyte:YugabyteDB:0fbdc56fb215d4d2e29ff88863aa2da5\n"
-        "forwarder:YugabyteDB:5de05d02de9ca99d5d15e69ea4c530d4\n", passwords));
+        env_.get(), std::string(kUserEntry) +
+            "forwarder:OtherRealm:00000000000000000000000000000000\n"
+            "forwarder:YugabyteDB:5de05d02de9ca99d5d15e69ea4c530d4\n", passwords));
     const auto certs = GetCertsDir();
     const auto ca = JoinPathSegments(certs, "ca.crt");
     opts_.num_tablet_servers = 0;
@@ -687,13 +688,10 @@ class MasterWebForwardingTest : public YBTest {
     return Format("https://$0$1", master->bound_http_hostport(), path);
   }
 
-  Status EnableServiceAccount() {
-    opts_.extra_master_flags.push_back("--master_webserver_service_account_netrc=" + netrc_);
-    return WriteStringToFile(
-        env_.get(), "machine 127.0.0.2 login forwarder password service-password\n", netrc_);
+  void EnableServiceAccount() {
+    opts_.extra_master_flags.push_back("--master_webserver_service_account=forwarder");
   }
 
-  const std::string netrc_ = GetTestPath("forwarder.netrc");
   ExternalMiniClusterOptions opts_;
   EasyCurl curl_;
   faststring body_;
@@ -701,7 +699,7 @@ class MasterWebForwardingTest : public YBTest {
 
 TEST_F(MasterWebForwardingTest, DigestThroughFollower) {
   opts_.num_masters = 3;
-  ASSERT_OK(EnableServiceAccount());
+  EnableServiceAccount();
   ExternalMiniCluster cluster(opts_);
   ASSERT_OK(cluster.Start());
   const auto leader = ASSERT_RESULT(cluster.GetLeaderMasterIndex());
@@ -716,11 +714,14 @@ TEST_F(MasterWebForwardingTest, DigestThroughFollower) {
   ASSERT_STR_CONTAINS(body_.ToString(), "Replication Factor");
   ASSERT_OK(curl_.FetchURL(PageUrl(follower, "/tablet-server-clocks"), &body_));
   ASSERT_STR_CONTAINS(body_.ToString(), "Heartbeat RTT");
+  ASSERT_OK(curl_.FetchURL(
+      PageUrl(follower, "/table?keyspace_name=system&table_name=local"), &body_));
+  ASSERT_STR_CONTAINS(body_.ToString(), "<h1>Table: system.local (");
 
-  ASSERT_OK(WriteStringToFile(
-      env_.get(), "machine 127.0.0.2 login forwarder password wrong-password\n", netrc_));
+  ASSERT_OK(WriteStringToFile(env_.get(), kUserEntry, GetTestPath("htdigest")));
   ASSERT_EQ("Remote error: HTTP 503", curl_.FetchURL(url, &body_).ToString(false));
   ASSERT_STR_CONTAINS(body_.ToString(), "Redirect to the leader master failed.");
+  ASSERT_OK(curl_.FetchURL(PageUrl(follower, "/masters"), &body_));
   ASSERT_OK(curl_.FetchURL(PageUrl(cluster.master(leader), "/tablet-replication"), &body_));
 }
 
@@ -730,7 +731,7 @@ class MasterWebUnavailableTest : public MasterWebForwardingTest,
   void SetUp() override {
     ASSERT_NO_FATALS(MasterWebForwardingTest::SetUp());
     if (GetParam()) {
-      ASSERT_OK(EnableServiceAccount());
+      EnableServiceAccount();
     }
     curl_.set_auth_creds("yugabyte", "yugabyte");
   }

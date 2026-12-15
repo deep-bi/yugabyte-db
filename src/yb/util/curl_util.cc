@@ -41,6 +41,7 @@
 #include "yb/gutil/casts.h"
 
 #include "yb/util/faststring.h"
+#include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 
@@ -89,17 +90,15 @@ Status EasyCurl::FetchURL(
   return DoRequest(url, std::nullopt, std::nullopt, timeout_sec, buf, headers);
 }
 
-Status EasyCurl::FetchHttpsWithDigestAuth(
-    const string& url, const string& ca_cert, const string& netrc_file,
-    faststring* dst, int64_t timeout_sec) {
-  EasyCurl curl;
-  curl.set_ca_cert(ca_cert);
-  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl.curl_, CURLOPT_PROTOCOLS_STR, "https")));
-  RETURN_NOT_OK(TranslateError(
-      curl_easy_setopt(curl.curl_, CURLOPT_NETRC_FILE, netrc_file.c_str())));
-  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl.curl_, CURLOPT_NETRC, CURL_NETRC_REQUIRED)));
-  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl.curl_, CURLOPT_HTTPAUTH, CURLAUTH_DIGEST)));
-  return curl.FetchURL(url, dst, timeout_sec);
+Result<string> EasyCurl::FetchHttpsAuthChallenge(const string& url, int64_t timeout_sec) {
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl_, CURLOPT_PROTOCOLS_STR, "https")));
+  faststring body;
+  RETURN_NOT_OK(DoRequest(url, std::nullopt, std::nullopt, timeout_sec, &body, {}, 401));
+  struct curl_header* header = nullptr;
+  if (curl_easy_header(curl_, "WWW-Authenticate", 0, CURLH_HEADER, -1, &header) != CURLHE_OK) {
+    return STATUS(RemoteError, "Missing WWW-Authenticate challenge");
+  }
+  return string(header->value);
 }
 
 Status EasyCurl::PostToURL(
@@ -130,7 +129,7 @@ string EasyCurl::EscapeString(const string& data) {
 Status EasyCurl::DoRequest(
     const string& url, const std::optional<const string>& post_data,
     const std::optional<const string>& content_type, int64_t timeout_sec, faststring* dst,
-    const std::vector<std::string>& headers) {
+    const std::vector<std::string>& headers, int expected_code) {
   CHECK_NOTNULL(dst)->clear();
 
   // Add headers if specified.
@@ -205,7 +204,7 @@ Status EasyCurl::DoRequest(
   RETURN_NOT_OK(TranslateError(curl_easy_perform(curl_)));
   long rc; // NOLINT(runtime/int) curl wants a long
   RETURN_NOT_OK(TranslateError(curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &rc)));
-  if (rc != 200) {
+  if (rc != expected_code) {
     return STATUS(RemoteError, strings::Substitute("HTTP $0", rc));
   }
 
