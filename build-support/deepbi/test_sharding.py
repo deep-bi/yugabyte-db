@@ -104,8 +104,7 @@ class ShardingTest(unittest.TestCase):
             stale_dir.mkdir(parents=True)
             (stale_dir / 'TEST-Previous.xml').write_text(stale_report)
         if cpp_tests is None:
-            cpp_tests = ['ann_methods_index_merge-test'] if suite == 'probe' else [
-                f'case_{i:02d}' for i in range(17)]
+            cpp_tests = [f'case_{i:02d}' for i in range(17)]
         (build / 'CTestTestfile.cmake').write_text(''.join(
             f'add_test({name} "{sys.executable}" "-c" '
             f'"raise SystemExit({int(fail_cpp and i == 0)})")\n' for i, name in enumerate(cpp_tests)))
@@ -177,48 +176,28 @@ if '--java-test' in args:
             if calls_file.exists() else []
         return result, output, calls
 
-    def test_probe_runs_both_prebuilt_tests(self):
-        method = 'org.yb.pgsql.TestPgSelect#testWhereClause'
-        result, output, calls = self.run_shard('probe', java_tests=[method])
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 2)
-        self.assertIn('--skip-build', calls[0])
-        self.assertEqual(calls[1][-3:], ['--java-test', method, '--skip-build'])
-        self.assertEqual((output.parent / '.m2/settings.xml').read_bytes(),
-                         (SCRIPTS / 'maven-settings.xml').read_bytes())
-        self.assertEqual([case.get('name') for case in ET.parse(output / 'ctest.xml').iter('testcase')],
-                         ['ann_methods_index_merge-test'])
-
-    def test_cpp_probe_failure_still_runs_java(self):
-        method = 'org.yb.pgsql.TestPgSelect#testWhereClause'
-        result, _, calls = self.run_shard('probe', java_tests=[method], fail_cpp=True)
+    def test_cpp_failure_fails_the_shard(self):
+        result, output, _ = self.run_shard('cpp', cpp_tests=['failing_test'], fail_cpp=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(calls[-1][-3:], ['--java-test', method, '--skip-build'])
+        self.assertIsNotNone(ET.parse(output / 'ctest.xml').find('.//failure'))
 
-    def test_java_probe_setup_failure_still_produces_cpp_result(self):
-        method = 'org.yb.pgsql.TestPgSelect#testWhereClause'
-        for options in ({'java_tests': []}, {'java_tests': [method], 'missing_maven_settings': True}):
-            with self.subTest(options=options):
-                result, output, calls = self.run_shard('probe', **options)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertTrue((output / 'ctest.xml').is_file())
-                self.assertEqual(len(calls), 1)
-                self.assertIn('--ctest-args', calls[0])
+    def test_missing_maven_settings_stops_java_before_tests(self):
+        result, _, calls = self.run_shard('java', missing_maven_settings=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
 
     def test_wrong_source_commit_stops_before_tests(self):
-        for suite in ('cpp', 'java', 'probe'):
+        for suite in ('cpp', 'java'):
             with self.subTest(suite=suite):
                 result, _, calls = self.run_shard(suite, source_sha='some-other-commit')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, [])
 
     def test_stale_failures_do_not_fail_the_selected_java_tests(self):
-        for suite in ('java', 'probe'):
-            with self.subTest(suite=suite):
-                result, _, _ = self.run_shard(
-                    suite, java_tests=['org.yb.pgsql.TestPgSelect#testWhereClause'],
-                    stale_report='<testsuite failures="1"><testcase><failure/></testcase></testsuite>')
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result, _, _ = self.run_shard(
+            'java', java_tests=self.java_tests[:2],
+            stale_report='<testsuite failures="1"><testcase><failure/></testcase></testsuite>')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_stale_success_cannot_replace_a_missing_selected_report(self):
         result, _, _ = self.run_shard(
@@ -274,6 +253,8 @@ if '--java-test' in args:
         for shard in range(1, 9):
             result, output, calls = self.run_shard('java', shard, 8)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((output.parent / '.m2/settings.xml').read_bytes(),
+                             (SCRIPTS / 'maven-settings.xml').read_bytes())
             selected = (output / 'java-test-list-shard.txt').read_text().splitlines()
             self.assertEqual([call[-3:] for call in calls],
                              [['--java-test', cls, '--skip-build'] for cls in selected])
