@@ -46,6 +46,7 @@ DEFINE_NON_RUNTIME_string(certs_for_client_dir, "",
     "Directory that contains certificate authority, private key and certificates for "
     "this server that should be used for client to server communications. "
     "When empty, the same dir as for server to server communications is used.");
+TAG_FLAG(certs_for_client_dir, sensitive_info);
 
 DEFINE_NON_RUNTIME_string(cert_node_filename, "",
     "The file name that will be used in the names of the node "
