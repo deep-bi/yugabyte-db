@@ -32,16 +32,22 @@
 
 #include "yb/master/master-path-handlers.h"
 
+#include <openssl/rand.h>
+
 #include <algorithm>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 
+#include <boost/beast/http/rfc7230.hpp>
 #include <boost/date_time/posix_time/time_formatters.hpp>
+#include <squeasel.h>
 
 #include "yb/common/common_consensus_util.h"
 #include "yb/common/xcluster_util.h"
@@ -58,6 +64,8 @@
 
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/stringprintf.h"
+#include "yb/gutil/strings/ascii_ctype.h"
+#include "yb/gutil/strings/escaping.h"
 #include "yb/gutil/strings/human_readable.h"
 #include "yb/gutil/strings/numbers.h"
 #include "yb/gutil/strings/split.h"
@@ -113,6 +121,10 @@ DEFINE_RUNTIME_int32(
 DEFINE_RUNTIME_bool(master_webserver_require_https, false,
     "Require HTTPS when redirecting master UI requests to the leader.");
 
+DEFINE_NON_RUNTIME_string(master_webserver_service_account, "",
+    "Username in webserver_password_file used to fetch leader UI pages over HTTPS "
+    "for authenticated users.");
+
 DEFINE_test_flag(bool, master_ui_redirect_to_leader, true,
                  "Redirect master UI requests to the master leader");
 
@@ -141,6 +153,72 @@ const int64_t kCurlTimeoutSec = 180;
 const char* GetProtocol() {
   return FLAGS_webserver_certificate_file.empty() || !FLAGS_master_webserver_require_https
       ? "http" : "https";
+}
+
+std::string LeaderRequestTarget(const Webserver::WebRequest& req) {
+  return req.redirect_uri + "?" + (req.query_string.empty() ? "" : req.query_string + "&") + "raw";
+}
+
+Result<std::string> ReadServiceAccountHash(
+    const std::string& password_file, const std::string& username, const std::string& realm) {
+  std::ifstream input(password_file);
+  SCHECK(input.is_open(), IOError, "Cannot open the webserver password file");
+  const auto prefix = username + ":" + realm + ":";
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.starts_with(prefix)) {
+      std::string ha1;
+      std::istringstream(line.substr(prefix.size())) >> ha1;
+      SCHECK(ha1.size() == 32 && std::ranges::all_of(ha1, ascii_isxdigit),
+             InvalidArgument, "Invalid service account Digest hash");
+      return ha1;
+    }
+  }
+  return STATUS(NotFound, "No webserver password entry for the service account in this realm");
+}
+
+std::string ReadHttpToken(std::istream& input) {
+  constexpr std::string_view kPunctuation = "!#$%&'*+-.^_`|~";
+  std::string token;
+  for (int c = input.peek(); c != std::istream::traits_type::eof(); c = input.peek()) {
+    if (!ascii_isalnum(c) && !kPunctuation.contains(static_cast<char>(c))) {
+      break;
+    }
+    token.push_back(static_cast<char>(input.get()));
+  }
+  return token;
+}
+
+Result<std::map<std::string, std::string>> ParseDigestParameters(const std::string& challenge) {
+  constexpr auto kMalformed = "Malformed leader Digest challenge";
+  SCHECK(std::ranges::none_of(challenge, [](char c) { return c != '\t' && ascii_iscntrl(c); }),
+         NotAuthorized, kMalformed);
+  std::istringstream input(challenge);
+  std::string scheme;
+  input >> scheme;
+  SCHECK(boost::beast::iequals(scheme, "Digest"), NotAuthorized, "Expected a Digest challenge");
+
+  std::map<std::string, std::string> params;
+  for (;;) {
+    input >> std::ws;
+    auto name = ReadHttpToken(input);
+    SCHECK(!name.empty() && (input >> std::ws).get() == '=', NotAuthorized, kMalformed);
+    input >> std::ws;
+    std::string value;
+    if (input.peek() == '"') {
+      SCHECK(input >> std::quoted(value), NotAuthorized, kMalformed);
+    } else {
+      value = ReadHttpToken(input);
+      SCHECK(!value.empty(), NotAuthorized, kMalformed);
+    }
+    SCHECK(params.emplace(ToLowerCase(name), std::move(value)).second, NotAuthorized,
+           "Duplicate leader Digest parameter");
+    input >> std::ws;
+    if (input.eof()) {
+      return params;
+    }
+    SCHECK(input.get() == ',', NotAuthorized, kMalformed);
+  }
 }
 
 std::optional<HostPortPB> GetPublicHttpHostPort(const ServerRegistrationPB& registration) {
@@ -308,11 +386,81 @@ void MasterPathHandlers::ZoneTabletCounts::operator+=(const ZoneTabletCounts& ot
   active_tablets_count += other.active_tablets_count;
 }
 
+Result<std::string> LeaderDigestHeader(
+    const std::string& challenge, const std::string& uri, const std::string& username,
+    const std::string& password_file) {
+  auto params = VERIFY_RESULT(ParseDigestParameters(challenge));
+  const auto& realm = params["realm"];
+  const auto& nonce = params["nonce"];
+  SCHECK(!realm.empty() && realm.find(':') == std::string::npos && !nonce.empty(), NotAuthorized,
+         "Invalid leader Digest realm or nonce");
+  const auto algorithm = params.find("algorithm");
+  const boost::beast::http::opt_token_list qop(params["qop"]);
+  SCHECK(boost::beast::http::validate_list(qop), NotAuthorized, "Malformed leader Digest qop list");
+  SCHECK((algorithm == params.end() || boost::beast::iequals(algorithm->second, "MD5")) &&
+         std::ranges::any_of(qop, [](auto token) { return boost::beast::iequals(token, "auth"); }),
+         NotAuthorized, "Unsupported leader Digest challenge");
+  SCHECK(username.find(':') == std::string::npos && !std::ranges::any_of(username, ascii_iscntrl) &&
+         !std::ranges::any_of(uri, ascii_iscntrl), InvalidArgument,
+         "Invalid Digest username or URI");
+  const auto ha1 = VERIFY_RESULT(ReadServiceAccountHash(password_file, username, realm));
+  unsigned char random[16];
+  SCHECK(RAND_bytes(random, sizeof(random)) == 1, InternalError, "Cannot generate a Digest nonce");
+  std::string cnonce;
+  b2a_hex(random, &cnonce, sizeof(random));
+  char ha2[33];
+  char response[33];
+  sq_md5(ha2, "GET:", uri.c_str(), static_cast<const char*>(nullptr));
+  sq_md5(response, ha1.c_str(), ":", nonce.c_str(), ":00000001:", cnonce.c_str(), ":auth:", ha2,
+         static_cast<const char*>(nullptr));
+  std::ostringstream header;
+  header << "Authorization: Digest username=" << std::quoted(username)
+         << ", realm=" << std::quoted(realm) << ", nonce=" << std::quoted(nonce)
+         << ", uri=" << std::quoted(uri) << ", qop=auth, nc=00000001, cnonce="
+         << std::quoted(cnonce) << ", response=" << std::quoted(response);
+  if (algorithm != params.end()) {
+    header << ", algorithm=" << algorithm->second;
+  }
+  if (auto opaque = params.find("opaque"); opaque != params.end()) {
+    header << ", opaque=" << std::quoted(opaque->second);
+  }
+  return header.str();
+}
+
+Result<std::string> MasterPathHandlers::FetchLeaderPageWithServiceAccount(
+    const Webserver::WebRequest& req) {
+  SCHECK(req.authenticated, NotAuthorized, "Web request was not authenticated");
+  const auto url = VERIFY_RESULT(GetLeaderAddress(req, "https"));
+  EasyCurl curl;
+  curl.set_ca_cert(FLAGS_webserver_ca_certificate_file);
+  const auto deadline = CoarseMonoClock::now() + std::chrono::seconds(kCurlTimeoutSec);
+  const auto challenge = VERIFY_RESULT(curl.FetchHttpsAuthChallenge(url, kCurlTimeoutSec));
+  const auto header = VERIFY_RESULT(LeaderDigestHeader(
+      challenge, LeaderRequestTarget(req), FLAGS_master_webserver_service_account,
+      master_->opts().webserver_opts.password_file));
+  const auto remaining = std::chrono::ceil<std::chrono::seconds>(deadline - CoarseMonoClock::now());
+  SCHECK(remaining.count() > 0, TimedOut, "Timed out authenticating to the leader");
+  faststring body;
+  RETURN_NOT_OK_PREPEND(curl.FetchURL(url, &body, remaining.count(), {header}), url);
+  return body.ToString();
+}
+
 // Retrieve the specified URL response from the leader master
 void MasterPathHandlers::RedirectToLeader(
     const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
   std::stringstream* output = &resp->output;
-  auto redirect_result = GetLeaderAddress(req);
+  if (!FLAGS_master_webserver_service_account.empty()) {
+    auto page = FetchLeaderPageWithServiceAccount(req);
+    if (page.ok()) {
+      *output << *page;
+    } else {
+      LOG(WARNING) << "Error forwarding master UI request: " << page.status();
+      resp->code = 503;
+      *output << "Redirect to the leader master failed.";
+    }
+    return;
+  }
+  auto redirect_result = GetLeaderAddress(req, GetProtocol());
   if (!redirect_result) {
     auto s = redirect_result.status();
     LOG(WARNING) << s.ToString();
@@ -337,7 +485,8 @@ void MasterPathHandlers::RedirectToLeader(
   *output << buf.ToString();
 }
 
-Result<std::string> MasterPathHandlers::GetLeaderAddress(const Webserver::WebRequest& req) {
+Result<std::string> MasterPathHandlers::GetLeaderAddress(
+    const Webserver::WebRequest& req, const char* protocol) {
   vector<ServerEntryPB> masters;
   Status s = master_->ListMasters(&masters);
   if (!s.ok()) {
@@ -357,21 +506,24 @@ Result<std::string> MasterPathHandlers::GetLeaderAddress(const Webserver::WebReq
     return STATUS(
         NotFound, "Unable to locate leader master to redirect this request: " + req.redirect_uri);
   }
+  // A Raft leader can still be unable to serve catalog requests (e.g. in emergency repair mode).
+  if (leader->instance_id().permanent_uuid() == master_->permanent_uuid()) {
+    return STATUS(ServiceUnavailable, "Local master is not ready to serve this request");
+  }
   auto& reg = leader->registration();
   auto http_broadcast_addresses = reg.broadcast_addresses();
   for (HostPortPB& host_port : http_broadcast_addresses) {
     host_port.set_port(reg.http_addresses(0).port());
   }
   return Format(
-      "$0://$1$2$3",
-      GetProtocol(),
+      "$0://$1$2",
+      protocol,
       HostPortPBToString(DesiredHostPort(
           http_broadcast_addresses,
           reg.http_addresses(),
           reg.cloud_info(),
           local_reg.cloud_info())),
-      req.redirect_uri,
-      req.query_string.empty() ? "?raw" : "?" + req.query_string + "&raw");
+      LeaderRequestTarget(req));
 }
 
 void MasterPathHandlers::CallIfLeaderOrPrintRedirect(
@@ -3178,7 +3330,6 @@ void MasterPathHandlers::HandleCheckIfLeader(const Webserver::WebRequest& req,
                                               Webserver::WebResponse* resp) {
   std::stringstream *output = &resp->output;
   JsonWriter jw(output, JsonWriter::COMPACT);
-  jw.StartObject();
   {
     SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
 
@@ -3188,6 +3339,7 @@ void MasterPathHandlers::HandleCheckIfLeader(const Webserver::WebRequest& req,
       return;
     }
 
+    jw.StartObject();
     jw.String("STATUS");
     jw.String(Status().CodeAsString());
     jw.EndObject();

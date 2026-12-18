@@ -41,6 +41,7 @@
 #include "yb/gutil/casts.h"
 
 #include "yb/util/faststring.h"
+#include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 
@@ -89,6 +90,17 @@ Status EasyCurl::FetchURL(
   return DoRequest(url, std::nullopt, std::nullopt, timeout_sec, buf, headers);
 }
 
+Result<string> EasyCurl::FetchHttpsAuthChallenge(const string& url, int64_t timeout_sec) {
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(curl_, CURLOPT_PROTOCOLS_STR, "https")));
+  faststring body;
+  RETURN_NOT_OK(DoRequest(url, std::nullopt, std::nullopt, timeout_sec, &body, {}, 401));
+  struct curl_header* header = nullptr;
+  if (curl_easy_header(curl_, "WWW-Authenticate", 0, CURLH_HEADER, -1, &header) != CURLHE_OK) {
+    return STATUS(RemoteError, "Missing WWW-Authenticate challenge");
+  }
+  return string(header->value);
+}
+
 Status EasyCurl::PostToURL(
     const string& url, const string& post_data, faststring* dst, int64_t timeout_sec) {
   return DoRequest(url, post_data, string("application/x-www-form-urlencoded"), timeout_sec, dst,
@@ -117,7 +129,7 @@ string EasyCurl::EscapeString(const string& data) {
 Status EasyCurl::DoRequest(
     const string& url, const std::optional<const string>& post_data,
     const std::optional<const string>& content_type, int64_t timeout_sec, faststring* dst,
-    const std::vector<std::string>& headers) {
+    const std::vector<std::string>& headers, int expected_code) {
   CHECK_NOTNULL(dst)->clear();
 
   // Add headers if specified.
@@ -150,6 +162,13 @@ Status EasyCurl::DoRequest(
   if (!cipher_list_.empty()) {
     RETURN_NOT_OK(
         TranslateError(curl_easy_setopt(curl_, CURLOPT_SSL_CIPHER_LIST, cipher_list_.c_str())));
+  }
+  if (auth_creds_) {
+    // reset both options when credentials are cleared because the curl handle is reused
+    RETURN_NOT_OK(TranslateError(curl_easy_setopt(
+        curl_, CURLOPT_HTTPAUTH, auth_creds_->empty() ? CURLAUTH_NONE : CURLAUTH_ANY)));
+    RETURN_NOT_OK(TranslateError(curl_easy_setopt(
+        curl_, CURLOPT_USERPWD, auth_creds_->empty() ? nullptr : auth_creds_->c_str())));
   }
 
   typedef std::unique_ptr<curl_slist, std::function<void(curl_slist*)>> CurlSlistPtr;
@@ -185,7 +204,7 @@ Status EasyCurl::DoRequest(
   RETURN_NOT_OK(TranslateError(curl_easy_perform(curl_)));
   long rc; // NOLINT(runtime/int) curl wants a long
   RETURN_NOT_OK(TranslateError(curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &rc)));
-  if (rc != 200) {
+  if (rc != expected_code) {
     return STATUS(RemoteError, strings::Substitute("HTTP $0", rc));
   }
 

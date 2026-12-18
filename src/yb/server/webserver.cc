@@ -423,7 +423,7 @@ Status Webserver::Impl::Start() {
       return STATUS(InvalidArgument, ss.str());
     }
     LOG(INFO) << "Webserver: Password file is " << opts_.password_file;
-    options.push_back("global_passwords_file");
+    options.push_back("global_auth_file");
     options.push_back(opts_.password_file.c_str());
   }
 
@@ -659,6 +659,8 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
   }
 
   req.request_method = request_info->request_method;
+  req.authenticated = !opts_.password_file.empty() &&
+                      request_info->remote_user && *request_info->remote_user;
   if (req.request_method == "POST") {
     const char* content_len_str = sq_get_header(connection, "Content-Length");
     int32_t content_len = 0;
@@ -707,8 +709,7 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
   for (const PathHandlerCallback& callback_ : handler.callbacks()) {
     callback_(req, resp_ptr);
     if (resp_ptr->code == 503) {
-      sq_printf(connection, SERVICE_UNAVAILABLE_MSG);
-      return SQ_HANDLED_CLOSE_CONNECTION;
+      break;
     }
   }
   if (use_style) {
@@ -745,6 +746,8 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
 
   // Generating headers and response.
   string str = output->str();
+  const bool service_unavailable = resp_ptr->code == 503;
+  const char* connection_header = service_unavailable ? "Connection: close\r\n" : "";
   auto content_type = use_style ? "text/html" : "text/plain";
   auto content_encoding = is_compressed ? "Content-Encoding: gzip\r\n" : "";
   auto hsts = IsSecure() && FLAGS_webserver_strict_transport_security
@@ -753,19 +756,21 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
 
   sq_printf(
       connection,
-      "HTTP/1.1 200 OK\r\n"
+      "HTTP/1.1 %s\r\n"
       "Content-Type: %s\r\n"
       "Content-Length: %zd\r\n"
       "X-Content-Type-Options: nosniff\r\n"
       "%s"
       "%s"
       "Access-Control-Allow-Origin: *\r\n"
+      "%s"
       "\r\n",
-      content_type, str.length(), content_encoding, hsts);
+      service_unavailable ? "503 Service Unavailable" : "200 OK",
+      content_type, str.length(), content_encoding, hsts, connection_header);
 
   // Make sure to use sq_write for printing the body; sq_printf truncates at 8kb
   sq_write(connection, str.c_str(), str.length());
-  return SQ_HANDLED_OK;
+  return service_unavailable ? SQ_HANDLED_CLOSE_CONNECTION : SQ_HANDLED_OK;
 }
 
 void Webserver::Impl::RegisterPathHandler(const string& path,

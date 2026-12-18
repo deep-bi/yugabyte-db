@@ -66,6 +66,10 @@ using TsUuidAndTabletReplica = std::pair<ConstRefWrap<std::string>, TabletReplic
 
 YB_DEFINE_ENUM(TServersViewType, (kTServersDefaultView)(kTServersClocksView));
 
+Result<std::string> LeaderDigestHeader(
+    const std::string& challenge, const std::string& uri, const std::string& username,
+    const std::string& password_file);
+
 // Web page support for the master.
 class MasterPathHandlers {
  public:
@@ -253,7 +257,8 @@ class MasterPathHandlers {
   }
 
   void RedirectToLeader(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
-  Result<std::string> GetLeaderAddress(const Webserver::WebRequest& req);
+  Result<std::string> FetchLeaderPageWithServiceAccount(const Webserver::WebRequest& req);
+  Result<std::string> GetLeaderAddress(const Webserver::WebRequest& req, const char* protocol);
   void RootHandler(const Webserver::WebRequest& req,
                    Webserver::WebResponse* resp);
   void HandleTabletServers(const Webserver::WebRequest& req,
