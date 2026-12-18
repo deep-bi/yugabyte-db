@@ -7,7 +7,8 @@ RUN dnf install -y epel-release dnf-plugins-core && \
     dnf install -y \
       git gcc gcc-c++ make binutils bison flex perl gettext \
       pkgconf-pkg-config patch diffutils findutils file which hostname procps-ng \
-      python3.11 python3.11-pip pam-devel openssl-devel glibc-langpack-en libatomic \
+      python3.11 python3.11-pip pam-devel openssl-devel libatomic \
+      glibc-langpack-en glibc-langpack-fr glibc-langpack-zh \
       rsync patchelf ninja-build golang curl-minimal ca-certificates tar gzip xz pigz \
       java-11-openjdk-devel maven time util-linux lsof iproute chrony && \
     dnf clean all
@@ -30,6 +31,23 @@ RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh && \
 COPY build.sh prepare-tests.sh test-prebuilt.sh check_maven.sh check_reports.py maven-settings.xml \
      select_cpp_tests.py el9-lto-archive.sh /ci/
 WORKDIR /src
+
+FROM build AS cpp
+USER root
+RUN dnf install -y --disablerepo='epel*' gdb strace libcap perl-Module-Build && \
+    dnf clean all && \
+    setcap cap_sys_ptrace=ep "$(readlink -f /usr/bin/gdb)" && \
+    setcap cap_sys_ptrace=ep "$(readlink -f /usr/bin/strace)"
+# pg_partman runs pg_prove against ysqlsh
+RUN cd /tmp && \
+    curl -fsSL --retry 3 -o pgtap.tar.gz \
+      https://cpan.metacpan.org/authors/id/D/DW/DWHEELER/TAP-Parser-SourceHandler-pgTAP-3.37.tar.gz && \
+    echo '6e928581442a1e687131f7b5d6f4ff44b7f8dcdf798d2d076bdcd07d8b7a597d  pgtap.tar.gz' | sha256sum -c - && \
+    tar -xzf pgtap.tar.gz && cd TAP-Parser-SourceHandler-pgTAP-3.37 && \
+    perl Build.PL --installdirs vendor && ./Build install && pg_prove --version && \
+    cd /tmp && rm -rf TAP-Parser-SourceHandler-pgTAP-3.37 pgtap.tar.gz
+COPY cpp-entrypoint.sh /ci/
+ENTRYPOINT ["bash", "/ci/cpp-entrypoint.sh"]
 
 FROM rockylinux:9 AS smoke
 

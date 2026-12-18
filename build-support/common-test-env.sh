@@ -883,12 +883,10 @@ is_linux_with_cgroups_setup() {
     return 0
   fi
 
-  # Alternate setup used on Spark workers for cgroup v2.
-  if grep -q 'yb_spark_worker_supervisor.service/supervisor' /proc/$$/cgroup ; then
-    return 0
-  fi
-
-  return 1
+  # Spark workers and Docker test containers delegate a sibling of the supervisor
+  local parent
+  parent=$(sed -n 's|^0::\(.*\)/supervisor$|\1|p' /proc/$$/cgroup)
+  [[ -n $parent && -w /sys/fs/cgroup$parent/yb-unit-test ]]
 }
 
 # shellcheck disable=SC2120
@@ -1011,21 +1009,13 @@ run_one_cxx_test() {
         systemd-run --scope --user -p "Delegate=cpu" "${test_wrapper_cmd_line[@]}"
       )
     else
-      # For CGroups v2 + Spark, since we run things as a systemd system service on Spark workers,
-      # systemd-run --user doesn't work (user is not logged in normally). So we instead have the
-      # following hierarchy set up under the service cgroup:
-      #   $SERVICE_CGROUP
-      #     - supervisor (supervisor script, this script, etc.)
-      #     - yb_unit_test (inner cgroup with CPU controller)
-      # and can just make a child cgroup under $THIS_PROCESS_CGROUP/../yb_unit_test that is
-      # dedicated to this test run.
-      # Note that for Jenkins build workers, we don't run things as a systemd service, so it falls
-      # under the other path.
+      # On cgroup v2, Spark workers and Docker containers run this wrapper in "supervisor"
+      # and delegate its sibling "yb-unit-test" for per-test CPU cgroups.
       #
       # For CGroup v1 we just rely on a global writable cgroup dedicated for YB unit tests
       # (/sys/fs/cgroup/cpu/yb-unit-test) that our dev and Jenkins environments have set up.
       # Since we have already moved to the /yb-unit-test cgroup of the CPU controller,
-      # $THIS_PROCESS_CGROUP/../yb_unit_test is just /yb_unit_test.
+      # $THIS_PROCESS_CGROUP/../yb-unit-test is just /yb-unit-test.
       local random_md5
       random_md5="$(head -c 32 /dev/urandom | md5sum | cut -d' ' -f 1)"
       local cgroup_name="$controller_cgroup/../yb-unit-test/run-r$random_md5.scope"

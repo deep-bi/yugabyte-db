@@ -41,6 +41,9 @@ run_vector_shard() {
 
 status=0
 if [[ $suite == cpp ]]; then
+  # RocksDB file IDs require FS_IOC_GETVERSION on the runner's filesystem
+  export TEST_IOCTL_FRIENDLY_TMPDIR=/src/build
+  export YB_TEST_TMP_BASE_DIR=/src/build
   ctest --test-dir build/latest --show-only=json-v1 > /out/ctest-tests.json
   vector_binary=pg_vector_index-test
   split_test=$(python3 /ci/select_cpp_tests.py ctest /out/ctest-tests.json "$shard" "$shard_count" \
@@ -74,6 +77,9 @@ awk -v shard="$shard" -v count="$shard_count" '(NR - 1) % count == shard - 1' \
 YB_TEST_ARTIFACT_LIST_PATH=$(mktemp)
 export YB_TEST_ARTIFACT_LIST_PATH
 trap 'rm -f "$YB_TEST_ARTIFACT_LIST_PATH"' EXIT
+# all methods in a class share the same fork and log budget
+export YB_JAVA_TEST_MAX_ALLOWED_LOG_BYTES=$((1024 * 1024 * 1024))
+common+=(--java-test-args -Dyb.forked.test.process.timeout.sec=3600)
 while IFS= read -r java_test; do
   # --java-test enables the Java build, so --skip-build must follow it
   ./yb_build.sh "${common[@]}" --java-test "$java_test" --skip-build || status=1

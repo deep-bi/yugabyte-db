@@ -101,6 +101,8 @@
     <dependency>
       <groupId>org.apache.commons</groupId>
       <artifactId>commons-lang3</artifactId>
+      <!-- commons-lang3 3.6 fails to detect JDK 11 during Spark startup -->
+      <version>3.12.0</version>
       <scope>test</scope>
     </dependency>
     <dependency>

@@ -141,9 +141,13 @@ if '--cxx-test' in args:
         sys.exit(int('Vector.Search/0' in selected and os.environ.get('FAIL_VECTOR') == '1'))
     sys.exit(0)
 if '--ctest-args' in args:
+    for key in ('TEST_IOCTL_FRIENDLY_TMPDIR', 'YB_TEST_TMP_BASE_DIR'):
+        assert pathlib.Path(os.environ[key]) == pathlib.Path.cwd() / 'build'
     sys.exit(subprocess.call(['ctest', '--test-dir', 'build/latest', '-j4', '--verbose'] +
                             shlex.split(args[args.index('--ctest-args') + 1])))
 if '--java-test' in args:
+    assert args[args.index('--java-test-args') + 1] == '-Dyb.forked.test.process.timeout.sec=3600'
+    assert int(os.environ['YB_JAVA_TEST_MAX_ALLOWED_LOG_BYTES']) == 1024 ** 3
     selector = args[args.index('--java-test') + 1]
     if os.environ.get('FAIL_JAVA') == selector:
         sys.exit(1)

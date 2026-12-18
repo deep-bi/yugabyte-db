@@ -28,8 +28,12 @@ uploads a test bundle for one day. Each shard verifies the bundle checksum and
 source commit before running tests.
 
 Every run uses 16 C++ shards and eight Java shards, up to four at a time.
-Each Java class runs in one Maven invocation on one shard.
+Each Java class runs in one Maven invocation with a 60-minute fork timeout and
+a 1 GiB server log limit. Individual JUnit timeouts still apply.
 The C++ shards split the long `pgwrapper_pg_vector_index-test` by case.
+They use Docker with the systemd cgroup v2 driver. Each shard mounts its own
+writable slice for per-test CPU limits and lets `gdb` and `strace` attach to
+processes in the container.
 
 ## Troubleshooting
 
