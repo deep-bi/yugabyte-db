@@ -13,9 +13,7 @@
 package org.yb.pgsql;
 
 import java.io.File;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.util.Arrays;
 
 import org.junit.Assume;
 import org.junit.BeforeClass;
@@ -23,14 +21,17 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
+import org.yb.util.ProcessUtil;
 
 @RunWith(value = YBTestRunner.class)
 public class TestPgRegressModulesYbTestPam extends BasePgRegressTest {
   @BeforeClass
   public static void requirePamBuild() throws Exception {
-    Path config = Paths.get(TestUtils.getBuildRootDir(), "postgres/include/server/pg_config.h");
-    Assume.assumeTrue("Requires a --with-pam build", Files.readAllLines(config).stream()
-        .anyMatch(line -> line.matches("#define\\s+USE_PAM\\s+1")));
+    String pgConfig = TestUtils.findBinary("../postgres/bin/pg_config");
+    String libs = ProcessUtil.runProcess(Arrays.asList(pgConfig, "--libs"), 10);
+    // match the build condition in yb_test_pam/Makefile
+    Assume.assumeTrue("Requires a --with-pam build",
+        Arrays.asList(libs.split("\\s+")).contains("-lpam"));
   }
 
   @Test

@@ -84,6 +84,15 @@ EasyCurl::~EasyCurl() {
   curl_easy_cleanup(curl_);
 }
 
+Status EasyCurl::SetAuthCreds(const string& user, const char* password) {
+  const bool clear = user.empty() && (!password || !*password);
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(
+      curl_, CURLOPT_HTTPAUTH, clear ? CURLAUTH_NONE : CURLAUTH_ANY)));
+  RETURN_NOT_OK(TranslateError(curl_easy_setopt(
+      curl_, CURLOPT_USERNAME, clear ? nullptr : user.c_str())));
+  return TranslateError(curl_easy_setopt(curl_, CURLOPT_PASSWORD, clear ? nullptr : password));
+}
+
 Status EasyCurl::FetchURL(
     const string& url, faststring* buf, int64_t timeout_sec,
     const std::vector<std::string>& headers) {
@@ -162,13 +171,6 @@ Status EasyCurl::DoRequest(
   if (!cipher_list_.empty()) {
     RETURN_NOT_OK(
         TranslateError(curl_easy_setopt(curl_, CURLOPT_SSL_CIPHER_LIST, cipher_list_.c_str())));
-  }
-  if (auth_creds_) {
-    // reset both options when credentials are cleared because the curl handle is reused
-    RETURN_NOT_OK(TranslateError(curl_easy_setopt(
-        curl_, CURLOPT_HTTPAUTH, auth_creds_->empty() ? CURLAUTH_NONE : CURLAUTH_ANY)));
-    RETURN_NOT_OK(TranslateError(curl_easy_setopt(
-        curl_, CURLOPT_USERPWD, auth_creds_->empty() ? nullptr : auth_creds_->c_str())));
   }
 
   typedef std::unique_ptr<curl_slist, std::function<void(curl_slist*)>> CurlSlistPtr;

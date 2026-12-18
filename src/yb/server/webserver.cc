@@ -592,6 +592,14 @@ sq_callback_result_t Webserver::Impl::BeginRequestCallbackStatic(struct sq_conne
 
 sq_callback_result_t Webserver::Impl::BeginRequestCallback(struct sq_connection* connection,
                                                            struct sq_request_info* request_info) {
+  // Squeasel can skip authentication if it cannot open the configured password file
+  if (!opts_.password_file.empty() &&
+      (!request_info->remote_user || !*request_info->remote_user)) {
+    sq_printf(connection, "HTTP/1.1 503 Service Unavailable\r\n"
+                          "Connection: close\r\nContent-Length: 0\r\n\r\n");
+    return SQ_HANDLED_CLOSE_CONNECTION;
+  }
+
   PathHandler* handler;
   {
     SharedLock<std::shared_timed_mutex> lock(lock_);

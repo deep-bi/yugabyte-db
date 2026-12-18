@@ -33,7 +33,7 @@ SUBDIRS = \
 		  worker_spi
 
 # YB authentication unit tests
-SUBDIRS += yb_test_pam yb_test_pam_provider
+SUBDIRS += yb_test_pam
 
 ifeq ($(with_ssl),openssl)
 SUBDIRS += ssl_passphrase_callback
