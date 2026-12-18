@@ -79,9 +79,11 @@ DEFINE_UNKNOWN_string(webserver_ca_certificate_file, "",
 DEFINE_UNKNOWN_string(webserver_certificate_file, "",
     "The location of the debug webserver's SSL certificate file, in .pem format. If "
     "empty, webserver SSL support is not enabled");
+TAG_FLAG(webserver_certificate_file, sensitive_info);
 DEFINE_UNKNOWN_string(webserver_private_key_file, "",
     "The location of the debug webserver's SSL private key file, in .pem format. If "
     "empty, the private key is assumed to be located in the same file as the certificate.");
+TAG_FLAG(webserver_private_key_file, sensitive_info);
 DEFINE_UNKNOWN_string(webserver_private_key_password, "",
     "The password for the debug webserver's SSL private key. If empty, no password is used.");
 DEFINE_UNKNOWN_string(webserver_authentication_domain, "",
@@ -89,6 +91,7 @@ DEFINE_UNKNOWN_string(webserver_authentication_domain, "",
 DEFINE_UNKNOWN_string(webserver_password_file, "",
     "(Optional) Location of .htpasswd file containing user names and hashed passwords for"
     " debug webserver authentication");
+TAG_FLAG(webserver_password_file, sensitive_info);
 DEFINE_NON_RUNTIME_string(webserver_ssl_ciphers, "",
     "The set of allowed cipher suites that clients may connect with when using a secure connection."
     "Must be listed in the OpenSSL format."
