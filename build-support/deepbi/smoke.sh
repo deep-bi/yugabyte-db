@@ -19,8 +19,8 @@ metadata = json.loads(pathlib.Path('version_metadata.json').read_text())
 for key in ('git_hash', 'version_number', 'build_number'):
     assert metadata[key] == manifest['version_metadata'][key], (key, metadata)
 assert metadata['git_hash'] == manifest['source_sha']
-for pattern in ('yb_test_pam.so', 'yb_test_pam_provider.so'):
-    assert not list(pathlib.Path('.').rglob(pattern)), f'Test library shipped: {pattern}'
+test_libraries = list(pathlib.Path('.').rglob('yb_test_pam*.so'))
+assert not test_libraries, f'Test libraries shipped: {test_libraries}'
 PY
 bash bin/post_install.sh
 bin/yb-master --version

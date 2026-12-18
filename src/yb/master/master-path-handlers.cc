@@ -32,10 +32,13 @@
 
 #include "yb/master/master-path-handlers.h"
 
+#include <fcntl.h>
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
+#include <unistd.h>
 
 #include <algorithm>
-#include <fstream>
+#include <cerrno>
 #include <functional>
 #include <iomanip>
 #include <map>
@@ -107,6 +110,7 @@
 #include "yb/util/jsonwriter.h"
 #include "yb/util/logging.h"
 #include "yb/util/object_provider.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/string_case.h"
 #include "yb/util/timestamp.h"
 #include "yb/util/url-coding.h"
@@ -159,22 +163,74 @@ std::string LeaderRequestTarget(const Webserver::WebRequest& req) {
   return req.redirect_uri + "?" + (req.query_string.empty() ? "" : req.query_string + "&") + "raw";
 }
 
-Result<std::string> ReadServiceAccountHash(
-    const std::string& password_file, const std::string& username, const std::string& realm) {
-  std::ifstream input(password_file);
-  SCHECK(input.is_open(), IOError, "Cannot open the webserver password file");
-  const auto prefix = username + ":" + realm + ":";
-  std::string line;
-  while (std::getline(input, line)) {
-    if (line.starts_with(prefix)) {
-      std::string ha1;
-      std::istringstream(line.substr(prefix.size())) >> ha1;
-      SCHECK(ha1.size() == 32 && std::ranges::all_of(ha1, ascii_isxdigit),
-             InvalidArgument, "Invalid service account Digest hash");
-      return ha1;
+std::string_view EffectiveDigestRealm(const WebserverOptions& opts) {
+  if (!opts.authentication_domain.empty()) {
+    return opts.authentication_domain;
+  }
+  // an unset domain uses Squeasel's default from its list of name/value pairs
+  for (auto option = sq_get_valid_option_names(); *option; option += 2) {
+    if (std::string_view(*option) == "authentication_domain" && option[1]) {
+      return option[1];
     }
   }
-  return STATUS(NotFound, "No webserver password entry for the service account in this realm");
+  return {};
+}
+
+Status ReadServiceAccountHash(
+    const std::string& password_file, const std::string& username, const std::string& realm,
+    char (&ha1)[33]) {
+  // keep password file errors local to the request, including EIO
+  int fd;
+  do {
+    fd = open(password_file.c_str(), O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  SCHECK(fd >= 0, IOError, "Cannot open the webserver password file");
+  auto close_file = ScopeExit([fd] {
+    if (close(fd) != 0) {
+      PLOG(WARNING) << "Failed to close the webserver password file";
+    }
+  });
+  // avoid leaving entries from the digest file in heap-backed stream buffers
+  char buffer[4096];
+  auto wipe = ScopeExit([&] { OPENSSL_cleanse(buffer, sizeof(buffer)); });
+  const auto prefix = username + ":" + realm + ":";
+  size_t matched = 0;
+  size_t digits = 0;
+  constexpr auto kInvalidHash = "Invalid service account Digest hash";
+  auto finish = [&]() -> Status {
+    SCHECK(digits == sizeof(ha1) - 1, InvalidArgument, kInvalidHash);
+    ha1[digits] = '\0';
+    return Status::OK();
+  };
+  for (;;) {
+    const auto count = read(fd, buffer, sizeof(buffer));
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    SCHECK(count >= 0, IOError, "Cannot read the webserver password file");
+    if (count == 0) {
+      SCHECK(matched == prefix.size(), NotFound,
+             "No webserver password entry for the service account in this realm");
+      return finish();
+    }
+    for (char c : std::string_view(buffer, count)) {
+      if (matched == prefix.size()) {
+        if (ascii_isspace(c)) {
+          if (digits != 0 || c == '\n') {
+            return finish();
+          }
+          continue;
+        }
+        SCHECK(digits < sizeof(ha1) - 1 && ascii_isxdigit(c), InvalidArgument, kInvalidHash);
+        ha1[digits++] = c;
+      } else if (c == '\n') {
+        matched = 0;
+      } else if (matched != std::string::npos) {
+        // skip the rest of a mismatched line, even if it spans multiple reads
+        matched = c == prefix[matched] ? matched + 1 : std::string::npos;
+      }
+    }
+  }
 }
 
 std::string ReadHttpToken(std::istream& input) {
@@ -388,12 +444,14 @@ void MasterPathHandlers::ZoneTabletCounts::operator+=(const ZoneTabletCounts& ot
 
 Result<std::string> LeaderDigestHeader(
     const std::string& challenge, const std::string& uri, const std::string& username,
-    const std::string& password_file) {
+    const WebserverOptions& webserver_opts) {
   auto params = VERIFY_RESULT(ParseDigestParameters(challenge));
   const auto& realm = params["realm"];
   const auto& nonce = params["nonce"];
   SCHECK(!realm.empty() && realm.find(':') == std::string::npos && !nonce.empty(), NotAuthorized,
          "Invalid leader Digest realm or nonce");
+  SCHECK(realm == EffectiveDigestRealm(webserver_opts), NotAuthorized,
+         "Unexpected leader Digest realm");
   const auto algorithm = params.find("algorithm");
   const boost::beast::http::opt_token_list qop(params["qop"]);
   SCHECK(boost::beast::http::validate_list(qop), NotAuthorized, "Malformed leader Digest qop list");
@@ -403,7 +461,6 @@ Result<std::string> LeaderDigestHeader(
   SCHECK(username.find(':') == std::string::npos && !std::ranges::any_of(username, ascii_iscntrl) &&
          !std::ranges::any_of(uri, ascii_iscntrl), InvalidArgument,
          "Invalid Digest username or URI");
-  const auto ha1 = VERIFY_RESULT(ReadServiceAccountHash(password_file, username, realm));
   unsigned char random[16];
   SCHECK(RAND_bytes(random, sizeof(random)) == 1, InternalError, "Cannot generate a Digest nonce");
   std::string cnonce;
@@ -411,8 +468,13 @@ Result<std::string> LeaderDigestHeader(
   char ha2[33];
   char response[33];
   sq_md5(ha2, "GET:", uri.c_str(), static_cast<const char*>(nullptr));
-  sq_md5(response, ha1.c_str(), ":", nonce.c_str(), ":00000001:", cnonce.c_str(), ":auth:", ha2,
-         static_cast<const char*>(nullptr));
+  {
+    char ha1[33] = {};
+    auto wipe = ScopeExit([&] { OPENSSL_cleanse(ha1, sizeof(ha1)); });
+    RETURN_NOT_OK(ReadServiceAccountHash(webserver_opts.password_file, username, realm, ha1));
+    sq_md5(response, ha1, ":", nonce.c_str(), ":00000001:", cnonce.c_str(), ":auth:", ha2,
+           static_cast<const char*>(nullptr));
+  }
   std::ostringstream header;
   header << "Authorization: Digest username=" << std::quoted(username)
          << ", realm=" << std::quoted(realm) << ", nonce=" << std::quoted(nonce)
@@ -437,7 +499,7 @@ Result<std::string> MasterPathHandlers::FetchLeaderPageWithServiceAccount(
   const auto challenge = VERIFY_RESULT(curl.FetchHttpsAuthChallenge(url, kCurlTimeoutSec));
   const auto header = VERIFY_RESULT(LeaderDigestHeader(
       challenge, LeaderRequestTarget(req), FLAGS_master_webserver_service_account,
-      master_->opts().webserver_opts.password_file));
+      master_->opts().webserver_opts));
   const auto remaining = std::chrono::ceil<std::chrono::seconds>(deadline - CoarseMonoClock::now());
   SCHECK(remaining.count() > 0, TimedOut, "Timed out authenticating to the leader");
   faststring body;

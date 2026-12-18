@@ -11,12 +11,15 @@
 // under the License.
 //
 
+#include <cerrno>
 #include <chrono>
 #include <memory>
 #include <ranges>
 #include <regex>
 #include <string>
 #include <unordered_set>
+
+#include <squeasel.h>
 
 #include "yb/client/client.h"
 #include "yb/client/client_fwd.h"
@@ -57,6 +60,7 @@
 
 #include "yb/rpc/messenger.h"
 
+#include "yb/server/webserver-test-util.h"
 #include "yb/server/webui_util.h"
 
 #include "yb/tablet/tablet_types.pb.h"
@@ -82,6 +86,7 @@
 #include "yb/util/test_util.h"
 #include "yb/util/thread.h"
 #include "yb/util/tsan_util.h"
+#include "yb/util/uuid.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
@@ -662,22 +667,28 @@ TEST_F_EX(MasterPathHandlersItest, Forward, MultiMasterPathHandlersItest) {
 
 class MasterWebForwardingTest : public YBTest {
  protected:
-  static constexpr char kUserEntry[] = "yugabyte:YugabyteDB:0fbdc56fb215d4d2e29ff88863aa2da5\n";
+  WebserverOptions WebOptions() {
+    WebserverOptions options;
+    options.authentication_domain = "YugabyteDB";
+    options.password_file = GetTestPath("htdigest");
+    return options;
+  }
 
   void SetUp() override {
     YBTest::SetUp();
-    const auto passwords = GetTestPath("htdigest");
-    ASSERT_OK(WriteStringToFile(
-        env_.get(), std::string(kUserEntry) +
-            "forwarder:OtherRealm:00000000000000000000000000000000\n"
-            "forwarder:YugabyteDB:5de05d02de9ca99d5d15e69ea4c530d4\n", passwords));
+    const auto web = WebOptions();
+    const auto& path = web.password_file;
+    ASSERT_OK(AddTestWebUser(path, "YugabyteDB", RandomHumanReadableString(16), &curl_));
+    for (const auto* realm : {"OtherRealm", "YugabyteDB"}) {
+      ASSERT_OK(AddTestWebUser(path, realm, "forwarder"));
+    }
     const auto certs = GetCertsDir();
     const auto ca = JoinPathSegments(certs, "ca.crt");
     opts_.num_tablet_servers = 0;
     opts_.extra_master_flags = {
         "--webserver_interface=127.0.0.2",
-        "--webserver_authentication_domain=YugabyteDB",
-        "--webserver_password_file=" + passwords,
+        "--webserver_authentication_domain=" + web.authentication_domain,
+        "--webserver_password_file=" + path,
         "--webserver_certificate_file=" + JoinPathSegments(certs, "node.127.0.0.2.crt"),
         "--webserver_private_key_file=" + JoinPathSegments(certs, "node.127.0.0.2.key"),
         "--webserver_ca_certificate_file=" + ca};
@@ -701,16 +712,63 @@ TEST_F(MasterWebForwardingTest, DigestChallengeParameters) {
   const auto header = ASSERT_RESULT(master::LeaderDigestHeader(
       R"(digest NONCE="abc+/=,123", algorithm=MD5, opaque="a\"b", )"
       R"(realm = "YugabyteDB", qop="auth-int, auth")",
-      "/tablet-replication?raw", "forwarder", GetTestPath("htdigest")));
+      "/tablet-replication?raw", "forwarder", WebOptions()));
   ASSERT_STR_CONTAINS(header, R"(nonce="abc+/=,123")");
   ASSERT_STR_CONTAINS(header, "algorithm=MD5");
   ASSERT_STR_CONTAINS(header, R"(opaque="a\"b")");
   ASSERT_STR_CONTAINS(header, "qop=auth,");
 }
 
+TEST_F(MasterWebForwardingTest, DefaultDigestRealm) {
+  auto web = WebOptions();
+  web.authentication_domain.clear();
+  ASSERT_OK(AddTestWebUser(web.password_file, "mydomain.com", "forwarder"));
+  ASSERT_OK(master::LeaderDigestHeader(
+      R"(Digest realm="mydomain.com", nonce="abc", qop=auth)", "/", "forwarder", web));
+
+  // reject a different realm before opening the file
+  ASSERT_OK(env_->DeleteFile(web.password_file));
+  const auto result = master::LeaderDigestHeader(
+      R"(Digest realm="YugabyteDB", nonce="abc", qop=auth)", "/", "forwarder", web);
+  ASSERT_NOK(result);
+  ASSERT_TRUE(result.status().IsNotAuthorized()) << result.status();
+}
+
+TEST_F(MasterWebForwardingTest, DigestFileBoundaries) {
+  const auto web = WebOptions();
+  const auto& path = web.password_file;
+  const auto header = [&] {
+    return master::LeaderDigestHeader(
+        R"(Digest realm="YugabyteDB", nonce="abc", qop=auth)", "/", "forwarder", web);
+  };
+  const auto hash = Uuid::Generate().ToHexString();
+  const std::string prefix = "forwarder:YugabyteDB:";
+  // split the account name and then the hash across reads, with no final newline
+  for (size_t padding : {4090, 4060}) {
+    const auto contents = std::string(padding, 'x') + "\n" + prefix + hash;
+    ASSERT_OK(WriteStringToFile(env_.get(), contents, path));
+    errno = EINTR;  // EOF must still terminate the hash after an earlier interruption
+    ASSERT_OK(header());
+  }
+  for (const auto& invalid : {hash.substr(1), hash + "0", hash.substr(1) + "z"}) {
+    ASSERT_OK(WriteStringToFile(env_.get(), prefix + invalid + "\n" + prefix + hash, path));
+    const auto result = header();
+    ASSERT_NOK(result);
+    ASSERT_TRUE(result.status().IsInvalidArgument()) << result.status();
+  }
+  ASSERT_OK(env_->DeleteFile(path));
+  const auto missing = header();
+  ASSERT_NOK(missing);
+  ASSERT_TRUE(missing.status().IsIOError()) << missing.status();
+}
+
 TEST_F(MasterWebForwardingTest, RejectUnsupportedDigestChallenge) {
+  const auto web = WebOptions();
   for (const auto* challenge : {
            R"(Basic realm="YugabyteDB")",
+           // the file also contains a valid forwarder entry for OtherRealm
+           R"(Digest realm="OtherRealm", nonce="abc", qop=auth)",
+           R"(Digest realm="yugabytedb", nonce="abc", qop=auth)",
            R"(Digest realm="YugabyteDB", nonce="abc", qop=auth, algorithm=SHA-256)",
            R"(Digest realm="YugabyteDB", nonce="abc", qop=auth-int)",
            R"(Digest realm="YugabyteDB", nonce="abc", qop="auth/int")",
@@ -722,7 +780,7 @@ TEST_F(MasterWebForwardingTest, RejectUnsupportedDigestChallenge) {
        }) {
     SCOPED_TRACE(challenge);
     auto result = master::LeaderDigestHeader(
-        challenge, "/tablet-replication?raw", "forwarder", GetTestPath("htdigest"));
+        challenge, "/tablet-replication?raw", "forwarder", web);
     ASSERT_FALSE(result.ok());
     ASSERT_TRUE(result.status().IsNotAuthorized()) << result.status();
   }
@@ -737,8 +795,9 @@ TEST_F(MasterWebForwardingTest, DigestThroughFollower) {
   auto* follower = cluster.master((leader + 1) % cluster.num_masters());
   const auto url = PageUrl(follower, "/tablet-replication");
 
-  ASSERT_EQ("Remote error: HTTP 401", curl_.FetchURL(url, &body_).ToString(false));
-  curl_.set_auth_creds("yugabyte", "yugabyte");
+  EasyCurl anonymous;
+  anonymous.set_ca_cert(JoinPathSegments(GetCertsDir(), "ca.crt"));
+  ASSERT_EQ("Remote error: HTTP 401", anonymous.FetchURL(url, &body_).ToString(false));
   ASSERT_OK(curl_.FetchURL(url, &body_));
   ASSERT_STR_CONTAINS(body_.ToString(), "<h3>Leaderless Tablets</h3>");
   ASSERT_OK(curl_.FetchURL(PageUrl(follower, "/"), &body_));
@@ -749,7 +808,8 @@ TEST_F(MasterWebForwardingTest, DigestThroughFollower) {
       PageUrl(follower, "/table?keyspace_name=system&table_name=local"), &body_));
   ASSERT_STR_CONTAINS(body_.ToString(), "<h1>Table: system.local (");
 
-  ASSERT_OK(WriteStringToFile(env_.get(), kUserEntry, GetTestPath("htdigest")));
+  ASSERT_TRUE(sq_modify_passwords_file(
+      GetTestPath("htdigest").c_str(), "YugabyteDB", "forwarder", nullptr));
   ASSERT_EQ("Remote error: HTTP 503", curl_.FetchURL(url, &body_).ToString(false));
   ASSERT_STR_CONTAINS(body_.ToString(), "Redirect to the leader master failed.");
   ASSERT_OK(curl_.FetchURL(PageUrl(follower, "/masters"), &body_));
@@ -764,7 +824,6 @@ class MasterWebUnavailableTest : public MasterWebForwardingTest,
     if (GetParam()) {
       EnableServiceAccount();
     }
-    curl_.set_auth_creds("yugabyte", "yugabyte");
   }
 
   void CheckUnavailable(ExternalMaster* master, const char* path, const std::string& legacy_error) {

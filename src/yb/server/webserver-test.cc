@@ -39,6 +39,7 @@
 #include "yb/gutil/strings/util.h"
 
 #include "yb/server/default-path-handlers.h"
+#include "yb/server/webserver-test-util.h"
 #include "yb/server/webserver.h"
 
 #include "yb/util/file_util.h"
@@ -46,6 +47,7 @@
 #include "yb/util/env_util.h"
 #include "yb/util/json_document.h"
 #include "yb/util/net/sockaddr.h"
+#include "yb/util/random_util.h"
 #include "yb/util/status.h"
 #include "yb/util/status_log.h"
 #include "yb/util/string_trim.h"
@@ -298,56 +300,65 @@ TEST_F(WebserverTest, TestStaticFiles) {
 
 class WebserverAuthTest : public WebserverTest {
  public:
-  WebserverAuthTest() {
-    password_file_ = GetTestPath("webserver-htdigest");
-  }
-
   WebserverOptions ServerOptions() override {
     auto opts = WebserverTest::ServerOptions();
     opts.authentication_domain = kAuthDomain;
-    opts.password_file = password_file_;
+    opts.password_file = GetTestPath("webserver-htdigest");
     return opts;
   }
 
   void SetUp() override {
-    // create the digest file before starting the server: user:realm:md5(user:realm:password)
-    // the hash below is md5("yugabyte:YugabyteDB:yugabyte")
-    ASSERT_OK(WriteStringToFile(
-        env_.get(),
-        Format("$0:$1:0fbdc56fb215d4d2e29ff88863aa2da5\n", kUser, kAuthDomain),
-        password_file_));
+    ASSERT_OK(AddTestWebUser(GetTestPath("webserver-htdigest"), kAuthDomain, user_, &curl_));
     WebserverTest::SetUp();
   }
 
  protected:
   static constexpr const char* kAuthDomain = "YugabyteDB";
-  static constexpr const char* kUser = "yugabyte";
-  static constexpr const char* kPassword = "yugabyte";
-  string password_file_;
+  const string user_ = RandomHumanReadableString(16);
 };
 
 TEST_F(WebserverAuthTest, TestUnauthenticatedRequestRejected) {
-  Status s = curl_.FetchURL(url_, &buf_);
+  Status s = EasyCurl().FetchURL(url_, &buf_);
   ASSERT_EQ("Remote error: HTTP 401", s.ToString(/* no file/line */ false));
 }
 
 TEST_F(WebserverAuthTest, TestAuthenticatedRequestSucceeds) {
-  curl_.set_auth_creds(kUser, kPassword);
   ASSERT_OK(curl_.FetchURL(url_, &buf_));
   ASSERT_STR_CONTAINS(buf_.ToString(), "Yugabyte");
 }
 
+TEST_F(WebserverAuthTest, TestPasswordFileUnavailableAfterStartup) {
+  ASSERT_OK(WriteStringToFile(env_.get(), "protected", static_dir_ + "/private.txt"));
+  const auto saved_file = GetTestPath("webserver-htdigest.saved");
+  EasyCurl anonymous;
+  for (const auto& url : {url_, url_ + "/private.txt"}) {
+    SCOPED_TRACE(url);
+    ASSERT_OK(curl_.FetchURL(url, &buf_));
+
+    ASSERT_OK(env_->RenameFile(GetTestPath("webserver-htdigest"), saved_file));
+    for (auto* client : {&anonymous, &curl_}) {
+      ASSERT_EQ("Remote error: HTTP 503", client->FetchURL(url, &buf_).ToString(false));
+      ASSERT_TRUE(buf_.empty());
+    }
+
+    ASSERT_OK(env_->RenameFile(saved_file, GetTestPath("webserver-htdigest")));
+    ASSERT_EQ("Remote error: HTTP 401", anonymous.FetchURL(url, &buf_).ToString(false));
+    ASSERT_OK(curl_.FetchURL(url, &buf_));
+  }
+}
+
 TEST_F(WebserverAuthTest, TestIncorrectPasswordRejected) {
-  curl_.set_auth_creds(kUser, "incorrect-password");
+  ASSERT_OK(curl_.FetchURL(url_, &buf_));
+  // the username is shorter than the generated credential
+  ASSERT_OK(curl_.SetAuthCreds(user_, user_.c_str()));
   Status s = curl_.FetchURL(url_, &buf_);
   ASSERT_EQ("Remote error: HTTP 401", s.ToString(/* no file/line */ false));
 }
 
 TEST_F(WebserverAuthTest, TestClearedCredentialsRejected) {
-  curl_.set_auth_creds(kUser, kPassword);
   ASSERT_OK(curl_.FetchURL(url_, &buf_));
 
-  curl_.set_auth_creds("", "");
+  ASSERT_OK(curl_.SetAuthCreds("", ""));
   Status s = curl_.FetchURL(url_, &buf_);
   ASSERT_EQ("Remote error: HTTP 401", s.ToString(/* no file/line */ false));
 }
